@@ -1,0 +1,1172 @@
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use landlock::{
+    AccessNet, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetStatus,
+};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
+};
+
+use super::{Error, HELPER_ARGUMENT, Policy, WRAPPER_ARGUMENT};
+use crate::Launch;
+
+fn find_bwrap() -> Option<PathBuf> {
+    ["/usr/bin/bwrap", "/bin/bwrap"]
+        .into_iter()
+        .find_map(|path| crate::program::checked_executable(Path::new(path)))
+        .or_else(|| crate::program::find_program("bwrap"))
+}
+
+/// Check that the running kernel supports Landlock TCP rules (ABI v4, Linux 6.7+).
+/// Calling `create()` without `restrict_self()` probes the kernel without restricting the host.
+fn landlock_tcp_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessNet::ConnectTcp | AccessNet::BindTcp)
+            .and_then(|rules| rules.create())
+            .is_ok()
+    })
+}
+
+pub(super) fn available(helper_program: impl FnOnce() -> Result<PathBuf, Error>) -> bool {
+    find_bwrap().is_some_and(|backend| {
+        helper_program().is_ok() && namespaces_permitted(&backend) && landlock_tcp_supported()
+    })
+}
+
+/// Why `available` is false, with what to do about it.
+pub(super) fn unavailable_reason(
+    helper_program: impl FnOnce() -> Result<PathBuf, Error>,
+) -> (String, String) {
+    match find_bwrap() {
+        None => (
+            "Bubblewrap (bwrap) is not installed.".into(),
+            "Install Bubblewrap 0.8 or newer from your distribution, for example `sudo apt install bubblewrap`.".into(),
+        ),
+        Some(_) if helper_program().is_err() => (
+            "The sandbox helper is missing.".into(),
+            "Install the trusted sandbox helper for this application.".into(),
+        ),
+        Some(backend) if !namespaces_permitted(&backend) => (
+            "The system refuses the user namespaces Bubblewrap needs.".into(),
+            "On Ubuntu 24.04 and later, load an AppArmor profile that lets bwrap create user namespaces. See CONTRIBUTING.md, \"Linux\".".into(),
+        ),
+        Some(_) => (
+            "The Linux kernel does not support Landlock TCP filtering (ABI 4).".into(),
+            "Use Linux 6.7 or newer with Landlock enabled.".into(),
+        ),
+    }
+}
+
+/// Whether Bubblewrap may create the namespaces every contained launch starts with. A host policy
+/// can refuse them while the tool is installed, as Ubuntu 24.04's AppArmor restriction on
+/// unprivileged user namespaces does, and the launch would then fail only after it was approved.
+///
+/// The probe runs Bubblewrap's own `--version` inside the namespaces, so it depends on no other
+/// program. Only success is remembered: a refusal is asked again, so a corrected host policy is
+/// noticed without restarting.
+fn namespaces_permitted(backend: &Path) -> bool {
+    static PROBE: NamespaceProbe = NamespaceProbe::new();
+    PROBE.check(|| probe_namespaces(backend))
+}
+
+// Only the success bit is shared. The mutex serializes first attempts, never
+// launches. Failure leaves the next caller free to retry after a host change.
+struct NamespaceProbe {
+    permitted: AtomicBool,
+    checking: Mutex<()>,
+}
+
+impl NamespaceProbe {
+    const fn new() -> Self {
+        Self {
+            permitted: AtomicBool::new(false),
+            checking: Mutex::new(()),
+        }
+    }
+
+    fn check(&self, probe: impl FnOnce() -> bool) -> bool {
+        if self.permitted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Ok(_guard) = self.checking.lock() else {
+            return false;
+        };
+        // A concurrent first caller may have finished while we waited.
+        if self.permitted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let success = probe();
+        if success {
+            self.permitted.store(true, Ordering::Relaxed);
+        }
+        success
+    }
+}
+
+fn probe_namespaces(backend: &Path) -> bool {
+    Command::new(backend)
+        .args([
+            "--die-with-parent",
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+        ])
+        .arg(backend)
+        .arg("--version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[path = "loopback.rs"]
+pub(crate) mod loopback;
+
+pub(super) enum Start<'a> {
+    Loopback(&'a Path),
+    Deferred,
+    Immediate,
+}
+
+pub(super) fn contain(
+    launch: &Launch,
+    policy: &Policy,
+    helper_program: impl FnOnce() -> Result<PathBuf, Error>,
+    start: Start<'_>,
+) -> Result<Launch, Error> {
+    // A deferred launch returns before mount construction. Reject malformed
+    // policies here too, before probing the host or resolving a helper.
+    policy.validate()?;
+    let backend = find_bwrap().ok_or(Error::Unavailable)?;
+    let helper = helper_program().map_err(|_| Error::Unavailable)?;
+    if !namespaces_permitted(&backend) {
+        return Err(Error::Unavailable);
+    }
+    let (program, args) = match start {
+        Start::Deferred => {
+            let mut args = vec![
+                WRAPPER_ARGUMENT.into(),
+                serde_json::to_string(policy).map_err(|_| Error::InvalidPath)?,
+                text(&backend)?,
+                text(&launch.program)?,
+            ];
+            args.extend(launch.args.iter().cloned());
+            (helper, args)
+        }
+        Start::Loopback(socket) => {
+            let cwd = std::fs::canonicalize(&launch.cwd).map_err(Error::Io)?;
+            (
+                backend,
+                mount_command(launch, policy, &helper, &cwd, Some(socket))?,
+            )
+        }
+        Start::Immediate => {
+            // Resolve the physical cwd just as current_dir() does in the wrapper.
+            let cwd = std::fs::canonicalize(&launch.cwd).map_err(Error::Io)?;
+            (backend, mount_command(launch, policy, &helper, &cwd, None)?)
+        }
+    };
+    let mut env = launch.env.clone();
+    env.retain(|(name, _)| !matches!(name.as_str(), "TMPDIR" | "RES_OPTIONS"));
+    env.push(("TMPDIR".into(), text(&policy.temporary)?));
+    if !policy.network_open {
+        env.push(("RES_OPTIONS".into(), "use-vc".into()));
+    }
+    Ok(Launch {
+        program,
+        args,
+        env,
+        cwd: launch.cwd.clone(),
+    })
+}
+
+pub(super) fn wrap(
+    policy: &Policy,
+    backend: &OsStr,
+    arguments: Vec<OsString>,
+) -> Result<(), Error> {
+    let mut arguments = arguments.into_iter();
+    let launch = Launch {
+        program: arguments.next().ok_or(Error::InvalidPath)?.into(),
+        args: arguments
+            .map(|argument| argument.into_string().map_err(|_| Error::InvalidPath))
+            .collect::<Result<_, _>>()?,
+        env: vec![],
+        cwd: std::env::current_dir().map_err(Error::Io)?,
+    };
+    let args = bubblewrap_args(&launch, policy)?;
+    Err(Error::Io(Command::new(backend).args(args).exec()))
+}
+
+fn bubblewrap_args(launch: &Launch, policy: &Policy) -> Result<Vec<String>, Error> {
+    let helper = std::env::current_exe().map_err(Error::Io)?;
+    mount_command(launch, policy, &helper, &launch.cwd, None)
+}
+
+fn mask_path(
+    path: &Path,
+    args: &mut Vec<String>,
+    readonly: &mut Vec<PathBuf>,
+) -> Result<(), Error> {
+    let value = text(path)?;
+    let metadata = match path.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    if metadata.is_dir() {
+        // Set the mode at mount time. Keep the read-only remount after writable binds.
+        args.extend(["--perms".into(), "0111".into(), "--tmpfs".into(), value]);
+        readonly.push(path.to_path_buf());
+    } else {
+        args.extend(["--ro-bind".into(), "/dev/null".into(), value]);
+    }
+    Ok(())
+}
+
+fn reopen_path(path: &Path, args: &mut Vec<String>) -> Result<(), Error> {
+    let value = text(path)?;
+    match path.metadata() {
+        Ok(_) => {
+            args.extend(["--ro-bind".into(), value.clone(), value]);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+const TMPFS_ROOTS: &[&str] = &["/tmp", "/run", "/var/tmp"];
+
+fn under_tmpfs_root(path: &Path) -> bool {
+    TMPFS_ROOTS.iter().any(|root| path.starts_with(root))
+}
+
+/// If `path` lives inside an AppImage FUSE mount (`/tmp/.mount_<name>/...`), return the
+/// AppImage root (`/tmp/.mount_<name>`) so bundled shared libraries and data files stay readable.
+fn appimage_mount_root(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    if components.next() != Some(std::path::Component::RootDir) {
+        return None;
+    }
+    if components.next() != Some(std::path::Component::Normal(OsStr::new("tmp"))) {
+        return None;
+    }
+    let std::path::Component::Normal(mount) = components.next()? else {
+        return None;
+    };
+    let name = mount.to_str()?;
+    if name.starts_with(".mount_") && name.len() > ".mount_".len() {
+        Some(PathBuf::from("/tmp").join(name))
+    } else {
+        None
+    }
+}
+
+fn rebind_resolv_conf(resolv_path: &Path, args: &mut Vec<String>) -> Result<(), Error> {
+    if let Ok(resolved) = std::fs::canonicalize(resolv_path)
+        && under_tmpfs_root(&resolved)
+    {
+        reopen_path(&resolved, args)?;
+    }
+    Ok(())
+}
+
+fn mount_command(
+    launch: &Launch,
+    policy: &Policy,
+    helper: &Path,
+    cwd: &Path,
+    socket: Option<&Path>,
+) -> Result<Vec<String>, Error> {
+    crate::policy_path(&policy.temporary)?;
+    policy.validate_temporary()?;
+    let helper = crate::program::checked_executable(helper).ok_or(Error::Unavailable)?;
+    let mut args: Vec<String> = [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/dev/shm",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/run",
+        "--tmpfs",
+        "/var/tmp",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut readonly = vec![
+        PathBuf::from("/tmp"),
+        "/run".into(),
+        "/var/tmp".into(),
+        "/dev".into(),
+        "/proc".into(),
+    ];
+    // Preserve symlinked DNS config under `/run` (e.g. systemd-resolved on Ubuntu/Fedora)
+    // and NixOS's `/run/current-system` when present on the host.
+    rebind_resolv_conf(Path::new("/etc/resolv.conf"), &mut args)?;
+    reopen_path(Path::new("/run/current-system"), &mut args)?;
+    for path in &policy.closed {
+        mask_path(path, &mut args, &mut readonly)?;
+    }
+    let mut reopened: Vec<PathBuf> = Vec::with_capacity(policy.open.len() + 2);
+    for path in &policy.open {
+        reopen_path(path, &mut args)?;
+        reopened.push(path.clone());
+    }
+    // Keep the target executable and the trusted helper readable if they live inside a closed
+    // directory or a tmpfs-masked root (`/tmp`, `/run`, `/var/tmp` -- for example AppImages,
+    // checkouts under `/tmp`, or NixOS binaries), without exposing sibling files in the parent
+    // directory. Track every reopened path so `policy.hidden` still masks anything overlapping.
+    if let Ok(program) = std::fs::canonicalize(&launch.program)
+        && (policy
+            .closed
+            .iter()
+            .any(|closed| program.starts_with(closed))
+            || under_tmpfs_root(&program))
+    {
+        let target = appimage_mount_root(&program).unwrap_or(program);
+        reopen_path(&target, &mut args)?;
+        reopened.push(target);
+    }
+    if policy
+        .closed
+        .iter()
+        .any(|closed| helper.starts_with(closed))
+        || under_tmpfs_root(&helper)
+    {
+        let target = appimage_mount_root(&helper).unwrap_or_else(|| helper.clone());
+        reopen_path(&target, &mut args)?;
+        reopened.push(target);
+    }
+    for path in &policy.hidden {
+        crate::policy_path(path)?;
+        // A hidden path strictly inside a closed directory and disjoint from every reopened
+        // (including program/helper) or writable path is already absent under the closed 0111
+        // tmpfs. Skipping it avoids extra stat() calls and avoids leaking host path existence.
+        let overlaps = |other: &PathBuf| path.starts_with(other) || other.starts_with(path);
+        let already_closed = policy.closed.iter().any(|closed| path.starts_with(closed))
+            && !reopened.iter().any(overlaps)
+            && !policy.writable.iter().any(overlaps);
+        if already_closed {
+            continue;
+        }
+        mask_path(path, &mut args, &mut readonly)?;
+    }
+    for path in &policy.writable {
+        args.extend(["--bind".into(), text(path)?, text(path)?]);
+    }
+    if socket.is_some() || (!policy.network_open && policy.ports.is_empty()) {
+        args.push("--unshare-net".into());
+    }
+    if let Some(socket) = socket {
+        args.extend(["--ro-bind".into(), text(socket)?, loopback::SOCKET.into()]);
+    }
+    for path in readonly {
+        args.extend(["--remount-ro".into(), text(&path)?]);
+    }
+    args.extend(["--chdir".into(), text(cwd)?, "--".into(), text(&helper)?]);
+    if socket.is_some() {
+        args.extend([
+            loopback::SUPERVISOR.into(),
+            loopback::namespace()?.to_string(),
+        ]);
+    } else {
+        args.push(HELPER_ARGUMENT.into());
+    }
+    args.extend([
+        serde_json::to_string(policy).map_err(|_| Error::InvalidPath)?,
+        text(&launch.program)?,
+    ]);
+    args.extend(launch.args.iter().cloned());
+    Ok(args)
+}
+
+fn text(path: &Path) -> Result<String, Error> {
+    if !path.is_absolute() {
+        return Err(Error::InvalidPath);
+    }
+    let s = path.to_str().ok_or(Error::InvalidPath)?;
+    if s.chars().any(char::is_control) {
+        return Err(Error::InvalidPath);
+    }
+    let rest = s.strip_prefix('/').ok_or(Error::InvalidPath)?;
+    if !rest.is_empty()
+        && rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(Error::InvalidPath);
+    }
+    Ok(s.to_owned())
+}
+
+pub(super) fn execute(
+    policy: &Policy,
+    program: &OsStr,
+    arguments: Vec<OsString>,
+) -> Result<(), Error> {
+    if !Path::new(program).is_absolute() {
+        return Err(Error::InvalidPath);
+    }
+    if !policy.network_open {
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessNet::ConnectTcp | AccessNet::BindTcp)
+            .map_err(|_| Error::Unavailable)?
+            .create()
+            .map_err(|_| Error::Unavailable)?;
+        if !policy.ports.is_empty() {
+            for port in policy.ports.iter().copied().chain([53]) {
+                ruleset = ruleset
+                    .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+                    .map_err(|_| Error::Unavailable)?;
+            }
+        }
+        if ruleset
+            .restrict_self()
+            .map_err(|_| Error::Unavailable)?
+            .ruleset
+            != RulesetStatus::FullyEnforced
+        {
+            return Err(Error::NotEnforced);
+        }
+    }
+    install_filter(policy.network_open)?;
+    Err(Error::Io(Command::new(program).args(arguments).exec()))
+}
+
+fn install_filter(network_open: bool) -> Result<(), Error> {
+    let seccomp_err = |err: seccompiler::BackendError| {
+        Error::Io(std::io::Error::other(format!(
+            "seccomp filter error: {err}"
+        )))
+    };
+    let condition = |index, operation, value| {
+        SeccompCondition::new(index, SeccompCmpArgLen::Dword, operation, value).map_err(seccomp_err)
+    };
+    let rule = |conditions| SeccompRule::new(conditions).map_err(seccomp_err);
+    let mut sockets = vec![rule(vec![
+        condition(0, SeccompCmpOp::Ne, libc::AF_INET as u64)?,
+        condition(0, SeccompCmpOp::Ne, libc::AF_INET6 as u64)?,
+    ])?];
+    if !network_open {
+        let mut types = Vec::new();
+        for flags in [
+            0,
+            libc::SOCK_NONBLOCK,
+            libc::SOCK_CLOEXEC,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        ] {
+            types.push(condition(
+                1,
+                SeccompCmpOp::Ne,
+                (libc::SOCK_STREAM | flags) as u64,
+            )?);
+        }
+        sockets.push(rule(types)?);
+        sockets.push(rule(vec![
+            condition(2, SeccompCmpOp::Ne, 0)?,
+            condition(2, SeccompCmpOp::Ne, libc::IPPROTO_TCP as u64)?,
+        ])?);
+    }
+    let mut rules = std::collections::BTreeMap::from([(libc::SYS_socket, sockets)]);
+    rules.insert(
+        libc::SYS_clone,
+        vec![rule(vec![condition(
+            0,
+            SeccompCmpOp::MaskedEq(libc::CLONE_NEWUSER as u64),
+            libc::CLONE_NEWUSER as u64,
+        )?])?],
+    );
+    for syscall in [
+        libc::SYS_io_uring_setup,
+        libc::SYS_bpf,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_mount,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_userfaultfd,
+        libc::SYS_perf_event_open,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+    ] {
+        rules.insert(syscall, vec![]);
+    }
+    let architecture = std::env::consts::ARCH
+        .try_into()
+        .map_err(|_| Error::Unavailable)?;
+    let program: BpfProgram = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        architecture,
+    )
+    .map_err(seccomp_err)?
+    .try_into()
+    .map_err(|err: seccompiler::BackendError| {
+        Error::Io(std::io::Error::other(format!(
+            "seccomp compile error: {err}"
+        )))
+    })?;
+    let fallback: BpfProgram = SeccompFilter::new(
+        std::collections::BTreeMap::from([(libc::SYS_clone3, vec![])]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        architecture,
+    )
+    .map_err(seccomp_err)?
+    .try_into()
+    .map_err(|err: seccompiler::BackendError| {
+        Error::Io(std::io::Error::other(format!(
+            "seccomp compile error: {err}"
+        )))
+    })?;
+    seccompiler::apply_filter(&fallback).map_err(|_| Error::Unavailable)?;
+    seccompiler::apply_filter(&reject_x32(program, architecture)).map_err(|_| Error::Unavailable)
+}
+
+fn reject_x32(program: BpfProgram, architecture: seccompiler::TargetArch) -> BpfProgram {
+    if architecture != seccompiler::TargetArch::x86_64 {
+        return program;
+    }
+    let mut guarded = vec![
+        seccompiler::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        seccompiler::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 1,
+            k: 512,
+        },
+        seccompiler::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: SeccompAction::Errno(libc::ENOSYS as u32).into(),
+        },
+    ];
+    guarded.extend(program);
+    guarded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x32_and_legacy_extended_syscalls_do_not_bypass_native_rules() {
+        let guarded = reject_x32(vec![], seccompiler::TargetArch::x86_64);
+        assert_eq!(guarded.len(), 3);
+        assert_eq!(
+            guarded[0].code,
+            (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16
+        );
+        assert_eq!(guarded[0].k, 0);
+        assert_eq!(
+            guarded[1].code,
+            (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16
+        );
+        assert_eq!(guarded[1].k, 512);
+        assert_eq!((guarded[1].jt, guarded[1].jf), (0, 1));
+        assert_eq!(
+            guarded[2].k,
+            u32::from(SeccompAction::Errno(libc::ENOSYS as u32))
+        );
+        assert!(reject_x32(vec![], seccompiler::TargetArch::aarch64).is_empty());
+    }
+
+    #[test]
+    fn concurrent_probes_retry_failure_and_share_success() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let probe = NamespaceProbe::new();
+        assert!(!probe.check(|| false));
+        let calls = AtomicUsize::new(0);
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(probe.check(|| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }));
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn warm_probe_does_not_wait_for_the_cold_lock() {
+        let probe = NamespaceProbe::new();
+        assert!(probe.check(|| true));
+        // Hold the lock in another thread with a bounded wait so a regression
+        // fails instead of hanging the test suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _guard = probe.checking.lock().unwrap();
+            scope.spawn(|| {
+                tx.send(probe.check(|| panic!("unexpected retry"))).unwrap();
+            });
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        });
+    }
+
+    fn fixture() -> (tempfile::TempDir, Launch, Policy) {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let policy = Policy::for_run(
+            crate::Containment::Contained,
+            home,
+            home,
+            home,
+            Some(home),
+            vec![],
+        )
+        .unwrap();
+        let launch = Launch {
+            program: "/bin/true".into(),
+            cwd: home.into(),
+            args: vec![],
+            env: vec![],
+        };
+        (root, launch, policy)
+    }
+
+    #[test]
+    fn immediate_and_deferred_build_the_same_bubblewrap_command() {
+        let (root, mut launch, mut policy) = fixture();
+        launch.args = vec!["--".into(), "argument with spaces".into()];
+        let helper = std::env::current_exe().unwrap();
+        let cwd = launch.cwd.canonicalize().unwrap();
+        launch.cwd = cwd.clone();
+        let path = root.path().join("private");
+        policy.hidden = vec![path.clone()];
+        let immediate = || mount_command(&launch, &policy, &helper, &cwd, None).unwrap();
+        let absent = immediate();
+        assert_eq!(absent, bubblewrap_args(&launch, &policy).unwrap());
+        // Both paths must inspect the filesystem again at the next launch.
+        std::fs::write(&path, b"synthetic").unwrap();
+        let present = immediate();
+        assert_ne!(present, absent);
+        assert_eq!(present, bubblewrap_args(&launch, &policy).unwrap());
+        assert!(present.ends_with(&launch.args));
+        assert!(matches!(
+            mount_command(&launch, &policy, &path, &cwd, None),
+            Err(Error::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn removed_helper_is_not_reused_on_the_next_launch() {
+        let (root, launch, policy) = fixture();
+        let helper = root.path().join("helper");
+        std::os::unix::fs::symlink("/bin/true", &helper).unwrap();
+        let prepare = || mount_command(&launch, &policy, &helper, &launch.cwd, None);
+        prepare().unwrap();
+        std::fs::remove_file(&helper).unwrap();
+        assert!(matches!(prepare(), Err(Error::Unavailable)));
+    }
+
+    #[test]
+    fn immediate_spawn_rejects_invalid_inputs_before_resolving_the_helper() {
+        let (_root, mut launch, mut policy) = fixture();
+        let spawn = |launch: &Launch, policy: &Policy| {
+            crate::spawn_contained(
+                launch,
+                policy,
+                || panic!("unexpected helper resolution"),
+                Stdio::null(),
+                Stdio::null(),
+                Stdio::null(),
+            )
+            .unwrap_err()
+        };
+        policy.model_hosts = Some(vec![]);
+        assert!(matches!(spawn(&launch, &policy), Error::Unavailable));
+        policy.model_hosts = None;
+        launch.cwd = "relative".into();
+        assert!(matches!(spawn(&launch, &policy), Error::InvalidPath));
+    }
+
+    #[test]
+    fn rejects_invalid_mount_paths_even_when_missing() {
+        let (_root, launch, base) = fixture();
+        for bad in [
+            "relative",
+            "/tmp/a/../b",
+            "/tmp/a/./b",
+            "/tmp/trailing/",
+            "/tmp//double",
+            "",
+            "/tmp/embedded\0nul",
+            "/tmp/line\nbreak",
+        ] {
+            let mut policy = base.clone();
+            policy.temporary = bad.into();
+            assert!(
+                matches!(bubblewrap_args(&launch, &policy), Err(Error::InvalidPath)),
+                "temporary {bad:?}"
+            );
+            let mut policy = base.clone();
+            policy.hidden = vec![bad.into()];
+            assert!(
+                matches!(bubblewrap_args(&launch, &policy), Err(Error::InvalidPath)),
+                "hidden {bad:?}"
+            );
+            let mut policy = base.clone();
+            policy.closed = vec![bad.into()];
+            assert!(
+                matches!(bubblewrap_args(&launch, &policy), Err(Error::InvalidPath)),
+                "closed {bad:?}"
+            );
+            let mut policy = base.clone();
+            policy.open = vec![bad.into()];
+            assert!(
+                matches!(bubblewrap_args(&launch, &policy), Err(Error::InvalidPath)),
+                "open {bad:?}"
+            );
+            let mut policy = base.clone();
+            policy.writable = vec![bad.into()];
+            assert!(
+                matches!(bubblewrap_args(&launch, &policy), Err(Error::InvalidPath)),
+                "writable {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_uninspectable_hidden_paths() {
+        let (root, launch, mut policy) = fixture();
+        let path = root.path().join("loop");
+        std::os::unix::fs::symlink("loop", &path).unwrap();
+        policy.hidden = vec![path];
+        assert!(matches!(
+            bubblewrap_args(&launch, &policy),
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[test]
+    fn masks_files_and_directories_but_skips_absent_paths() {
+        let (root, launch, mut policy) = fixture();
+        let file = root.path().join("private");
+        let directory = root.path().join("state");
+        let missing = root.path().join("absent");
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        policy.hidden = vec![file.clone(), directory.clone(), missing.clone()];
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+        let file = file.to_str().unwrap();
+        let directory = directory.to_str().unwrap();
+        assert!(
+            mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", file])
+        );
+        assert!(
+            mounts
+                .windows(4)
+                .any(|w| w == ["--perms", "0111", "--tmpfs", directory])
+        );
+        assert!(mounts.windows(2).any(|w| w == ["--remount-ro", directory]));
+        assert!(!mounts.contains(&text(&missing).unwrap()));
+    }
+
+    #[test]
+    fn closes_home_reopens_toolchains_and_hides_credentials_inside_them() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let work = home.join("work");
+        let scratch = home.join("scratch");
+        let state = home.join("state");
+        let cargo_dir = home.join(".cargo");
+        let creds = cargo_dir.join("credentials.toml");
+        let ssh = home.join(".ssh");
+        for path in [&work, &scratch, &state, &cargo_dir, &ssh] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(&creds, b"token").unwrap();
+
+        let policy = Policy::for_run(
+            crate::Containment::Contained,
+            &work,
+            &scratch,
+            &state,
+            Some(&home),
+            vec![],
+        )
+        .unwrap();
+        let launch = Launch {
+            program: "/bin/true".into(),
+            cwd: work.clone(),
+            args: vec![],
+            env: vec![],
+        };
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+
+        let pos = |needle: &[&str]| mounts.windows(needle.len()).position(|w| w == needle);
+        let home_s = home.to_str().unwrap();
+        let cargo_s = cargo_dir.to_str().unwrap();
+        let creds_s = creds.to_str().unwrap();
+        let ssh_s = ssh.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+
+        let closed_at = pos(&["--perms", "0111", "--tmpfs", home_s]).unwrap();
+        let open_at = pos(&["--ro-bind", cargo_s, cargo_s]).unwrap();
+        let creds_at = pos(&["--ro-bind", "/dev/null", creds_s]).unwrap();
+        let work_at = pos(&["--bind", work_s, work_s]).unwrap();
+        let remount_at = pos(&["--remount-ro", home_s]).unwrap();
+
+        assert!(
+            closed_at < open_at,
+            "home must close before toolchains reopen"
+        );
+        assert!(
+            open_at < creds_at,
+            "credentials inside open toolchains must be masked after"
+        );
+        assert!(
+            creds_at < work_at,
+            "writable workspace binds come after hidden masks"
+        );
+        assert!(
+            work_at < remount_at,
+            "readonly remount comes after writable binds"
+        );
+        // `.ssh` is strictly inside closed home and outside open/writable, so it should not
+        // generate a redundant mount or leak its existence.
+        assert!(!mounts.iter().any(|arg| arg == ssh_s));
+    }
+
+    #[test]
+    fn program_directly_in_closed_root_does_not_rebind_root() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let binary = home.join("tool");
+        std::fs::write(&binary, b"fixture").unwrap();
+        let work = home.join("work");
+        let scratch = home.join("scratch");
+        let state = home.join("state");
+        for path in [&work, &scratch, &state] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let policy = Policy::for_run(
+            crate::Containment::Contained,
+            &work,
+            &scratch,
+            &state,
+            Some(&home),
+            vec![],
+        )
+        .unwrap();
+        let launch = Launch {
+            program: binary.clone(),
+            cwd: work,
+            args: vec![],
+            env: vec![],
+        };
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+        let home_s = home.to_str().unwrap();
+        let binary_s = binary.to_str().unwrap();
+        assert!(
+            !mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", home_s, home_s])
+        );
+        assert!(
+            mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", binary_s, binary_s])
+        );
+    }
+
+    #[test]
+    fn program_inside_hidden_folder_still_masks_the_hidden_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let codex = home.join(".codex");
+        let codex_bin = codex.join("bin");
+        let work = home.join("work");
+        let scratch = home.join("scratch");
+        let state = home.join("state");
+        for path in [&codex, &codex_bin, &work, &scratch, &state] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let binary = codex.join("codex");
+        let nested_binary = codex_bin.join("codex");
+        std::fs::write(&binary, b"fixture").unwrap();
+        std::fs::write(&nested_binary, b"fixture").unwrap();
+        std::fs::write(codex.join("auth.json"), b"secret").unwrap();
+
+        let policy = Policy::for_run(
+            crate::Containment::Contained,
+            &work,
+            &scratch,
+            &state,
+            Some(&home),
+            vec![],
+        )
+        .unwrap();
+
+        for prog in [&binary, &nested_binary] {
+            let launch = Launch {
+                program: prog.clone(),
+                cwd: work.clone(),
+                args: vec![],
+                env: vec![],
+            };
+            let args = bubblewrap_args(&launch, &policy).unwrap();
+            let mounts = args.split(|arg| arg == "--").next().unwrap();
+            let pos = |needle: &[&str]| mounts.windows(needle.len()).position(|w| w == needle);
+            let codex_s = codex.to_str().unwrap();
+            let reopen_target = prog.to_str().unwrap();
+            let reopen_at = pos(&["--ro-bind", reopen_target, reopen_target]).unwrap();
+            let mask_at = pos(&["--perms", "0111", "--tmpfs", codex_s]).unwrap();
+            let remount_at = pos(&["--remount-ro", codex_s]).unwrap();
+            assert!(
+                reopen_at < mask_at && mask_at < remount_at,
+                "hidden folder must be masked after program reopen: {prog:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mounts_dev_with_private_shm_and_rebinds_programs_under_tmpfs_roots() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let bin_dir = dir.join("bin");
+        let work = dir.join("work");
+        let scratch = dir.join("scratch");
+        let state = dir.join("state");
+        for path in [&bin_dir, &work, &scratch, &state] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let prog = bin_dir.join("app");
+        std::fs::write(&prog, b"fixture").unwrap();
+        let helper_copy = bin_dir.join("helper");
+        std::fs::copy(std::env::current_exe().unwrap(), &helper_copy).unwrap();
+
+        let policy = Policy::for_run(
+            crate::Containment::Contained,
+            &work,
+            &scratch,
+            &state,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let launch = Launch {
+            program: prog,
+            cwd: work.clone(),
+            args: vec![],
+            env: vec![],
+        };
+        let args = mount_command(&launch, &policy, &helper_copy, &work, None).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+        assert!(mounts.windows(2).any(|w| w == ["--dev", "/dev"]));
+        assert!(mounts.windows(2).any(|w| w == ["--tmpfs", "/dev/shm"]));
+        assert!(mounts.windows(2).any(|w| w == ["--remount-ro", "/dev"]));
+        let prog_s = launch.program.to_str().unwrap();
+        let bin_s = bin_dir.to_str().unwrap();
+        let helper_s = helper_copy.to_str().unwrap();
+        assert!(
+            mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", prog_s, prog_s])
+        );
+        assert!(
+            !mounts.windows(3).any(|w| w == ["--ro-bind", bin_s, bin_s]),
+            "parent directory of executable under /tmp must not be reopened"
+        );
+        assert!(
+            mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", helper_s, helper_s])
+        );
+        assert!(
+            !mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp", "/tmp"])
+        );
+    }
+
+    #[test]
+    fn offline_policy_unshares_network_while_granted_ports_and_online_do_not() {
+        let (_root, launch, mut policy) = fixture();
+        policy.ports.clear();
+        policy.network_open = false;
+        let offline = bubblewrap_args(&launch, &policy).unwrap();
+        let offline_mounts = offline.split(|arg| arg == "--").next().unwrap();
+        assert!(
+            offline_mounts.iter().any(|arg| arg == "--unshare-net"),
+            "offline policy must isolate the network namespace"
+        );
+
+        policy.ports = vec![443];
+        let restricted = bubblewrap_args(&launch, &policy).unwrap();
+        let restricted_mounts = restricted.split(|arg| arg == "--").next().unwrap();
+        assert!(
+            !restricted_mounts.iter().any(|arg| arg == "--unshare-net"),
+            "port-restricted policy needs host networking for granted ports"
+        );
+
+        policy.ports.clear();
+        policy.network_open = true;
+        let online = bubblewrap_args(&launch, &policy).unwrap();
+        let online_mounts = online.split(|arg| arg == "--").next().unwrap();
+        assert!(
+            !online_mounts.iter().any(|arg| arg == "--unshare-net"),
+            "online policy must not unshare networking"
+        );
+    }
+
+    #[test]
+    fn rebind_resolv_conf_binds_symlink_targets_under_tmpfs_roots() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let target = dir.path().join("stub-resolv.conf");
+        std::fs::write(&target, b"nameserver 127.0.0.53\n").unwrap();
+        let link = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut args = Vec::new();
+        rebind_resolv_conf(&link, &mut args).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let expected = canonical.to_str().unwrap();
+        assert_eq!(args, vec!["--ro-bind", expected, expected]);
+    }
+
+    #[test]
+    fn appimage_helper_or_program_rebinds_its_mount_root_without_exposing_tmp() {
+        assert_eq!(
+            appimage_mount_root(Path::new("/tmp/.mount_App123/usr/bin/app")),
+            Some(PathBuf::from("/tmp/.mount_App123"))
+        );
+        assert_eq!(
+            appimage_mount_root(Path::new("/tmp/.mount_/usr/bin/app")),
+            None
+        );
+        assert_eq!(
+            appimage_mount_root(Path::new("/tmp/other/usr/bin/app")),
+            None
+        );
+
+        let appimage = tempfile::Builder::new()
+            .prefix(".mount_runward_")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let app_root = appimage.path().canonicalize().unwrap();
+        let usr_bin = app_root.join("usr/bin");
+        let work_dir = tempfile::tempdir().unwrap();
+        let work = work_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        let prog = usr_bin.join("app");
+        std::fs::write(&prog, b"fixture").unwrap();
+        let helper_copy = usr_bin.join("helper");
+        std::fs::copy(std::env::current_exe().unwrap(), &helper_copy).unwrap();
+
+        let policy = Policy::for_run(
+            crate::Containment::Contained,
+            &work,
+            &work,
+            &work,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let launch = Launch {
+            program: prog,
+            cwd: work.clone(),
+            args: vec![],
+            env: vec![],
+        };
+        let args = mount_command(&launch, &policy, &helper_copy, &work, None).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+        let root_s = app_root.to_str().unwrap();
+        assert!(
+            mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", root_s, root_s])
+        );
+        assert!(
+            !mounts
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp", "/tmp"])
+        );
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark, run explicitly with --nocapture"]
+    fn measure_bubblewrap_args() {
+        use std::{hint::black_box, time::Instant};
+
+        let (_root, launch, policy) = fixture();
+        let prepare = || {
+            black_box(bubblewrap_args(&launch, &policy).unwrap());
+        };
+        let mut samples = [0; 51];
+        for _ in 0..50 {
+            prepare();
+        }
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..50 {
+                prepare();
+            }
+            *sample = start.elapsed().as_nanos() / 50;
+        }
+        samples.sort_unstable();
+        println!("wrapper median={} ns p95={} ns", samples[25], samples[48]);
+    }
+}

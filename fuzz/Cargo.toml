@@ -1,0 +1,20 @@
+[package]
+name = "runward-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+runward = { path = ".." }
+
+[[bin]]
+name = "policy_and_sbpl"
+path = "fuzz_targets/policy_and_sbpl.rs"
+test = false
+doc = false
+bench = false

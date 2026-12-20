@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest a new capability or policy option
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to contain or launch, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The behavior or API you would like.
+    validations:
+      required: true
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Affected platforms
+      multiple: true
+      options:
+        - macOS
+        - Linux
+        - Windows
+  - type: textarea
+    id: security
+    attributes:
+      label: Security impact
+      description: Does this widen what a contained workload can reach? How should it fail when unsupported?

@@ -1,0 +1,227 @@
+Linux release benchmark. Times in microseconds except strace summaries.
+before = prior working tree, update = shared probe and mount-time permissions
+cold rows = worker count, build, elapsed batch time
+The trace rows are separate from latency samples.
+
+cold 1 before 64782
+cold 1 update 30537
+cold 1 update 49613
+cold 1 before 42874
+cold 1 before 64360
+cold 1 update 34398
+cold 1 update 47886
+cold 1 before 43223
+cold 1 before 41135
+cold 1 update 31910
+cold 1 update 51536
+cold 1 before 37308
+cold 1 before 52826
+cold 1 update 32981
+cold 1 update 33460
+cold 1 before 71113
+cold 1 before 28164
+cold 1 update 34791
+cold 1 update 38731
+cold 1 before 27205
+cold 1 before 48694
+cold 1 update 26691
+cold 1 update 44571
+cold 1 before 32633
+cold 1 before 35338
+cold 1 update 34703
+cold 1 update 57985
+cold 1 before 34795
+cold 1 before 27084
+cold 1 update 40946
+cold 1 update 39053
+cold 1 before 29926
+cold 1 before 48629
+cold 1 update 26589
+cold 1 update 33608
+cold 1 before 35219
+cold 1 before 32992
+cold 1 update 45725
+cold 1 update 33936
+cold 1 before 33120
+cold 1 before 34668
+cold 1 update 26494
+trace before 1
+58095
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 48.17    0.003376         482         7           execve
+ 25.53    0.001789         447         4           clone
+ 24.39    0.001709          13       131           mount
+  1.83    0.000128          42         3           clone3
+  0.09    0.000006           6         1           chmod
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.007008          48       146           total
+trace update 1
+58498
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 57.72    0.004726         675         7           execve
+ 19.47    0.001594          12       131           mount
+ 19.27    0.001578         394         4           clone
+  3.54    0.000290          96         3           clone3
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.008188          56       145           total
+cold 4 before 51171
+cold 4 update 47271
+cold 4 update 59466
+cold 4 before 45085
+cold 4 before 96017
+cold 4 update 67397
+cold 4 update 53066
+cold 4 before 85536
+cold 4 before 62446
+cold 4 update 75173
+cold 4 update 81523
+cold 4 before 57950
+cold 4 before 93790
+cold 4 update 51292
+cold 4 update 96120
+cold 4 before 122070
+cold 4 before 89393
+cold 4 update 86767
+cold 4 update 78119
+cold 4 before 82073
+cold 4 before 110449
+cold 4 update 63398
+cold 4 update 76926
+cold 4 before 73808
+cold 4 before 98329
+cold 4 update 92903
+cold 4 update 50579
+cold 4 before 61564
+cold 4 before 67970
+cold 4 update 73647
+cold 4 update 62210
+cold 4 before 86456
+cold 4 before 114255
+cold 4 update 45868
+cold 4 update 74327
+cold 4 before 46722
+cold 4 before 55943
+cold 4 update 67097
+cold 4 update 33688
+cold 4 before 70195
+cold 4 before 59695
+cold 4 update 36377
+trace before 4
+129207
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 44.36    0.013618         544        25           execve
+ 27.29    0.008376          15       524           mount
+ 23.93    0.007345         459        16           clone
+  4.31    0.001322         110        12           clone3
+  0.11    0.000035           8         4           chmod
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.030696          52       581           total
+trace update 4
+126184
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 41.13    0.007633          21       359           mount
+ 30.59    0.005677         298        19           execve
+ 16.96    0.003148         314        10           clone
+ 11.32    0.002101         233         9           clone3
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.018559          46       397           total
+before 1
+workers=1 batch us first=47927 median=21715 p95=29362
+phase (us) first-max median p95
+policy 86 72 134
+contain+command 12509 72 143
+spawn-to-ready 34730 19854 28732
+ready-to-exit 601 870 2823
+total 47927 21715 29362
+before 4
+workers=4 batch us first=52782 median=38506 p95=67154
+phase (us) first-max median p95
+policy 381 63 112
+contain+command 25020 59 124
+spawn-to-ready 29122 33383 60457
+ready-to-exit 787 872 4491
+total 52782 35508 62804
+update 1
+workers=1 batch us first=31220 median=22250 p95=39395
+phase (us) first-max median p95
+policy 66 78 134
+contain+command 12696 88 180
+spawn-to-ready 16740 19454 38628
+ready-to-exit 1716 797 5560
+total 31220 22250 39395
+update 4
+workers=4 batch us first=50105 median=38330 p95=63711
+phase (us) first-max median p95
+policy 504 64 122
+contain+command 17963 67 147
+spawn-to-ready 30559 31620 57423
+ready-to-exit 2333 846 4325
+total 49636 33501 58586
+update 1
+workers=1 batch us first=20273 median=22946 p95=42914
+phase (us) first-max median p95
+policy 111 77 115
+contain+command 8908 92 154
+spawn-to-ready 10889 21865 41208
+ready-to-exit 364 817 5284
+total 20273 22946 42914
+update 4
+workers=4 batch us first=33833 median=44367 p95=73037
+phase (us) first-max median p95
+policy 215 67 116
+contain+command 9299 72 124
+spawn-to-ready 23915 38247 64019
+ready-to-exit 1191 1006 6468
+total 33831 39604 68760
+before 1
+workers=1 batch us first=44380 median=19570 p95=34394
+phase (us) first-max median p95
+policy 177 69 121
+contain+command 9972 82 161
+spawn-to-ready 33109 18643 33135
+ready-to-exit 1121 818 1895
+total 44380 19570 34394
+before 4
+workers=4 batch us first=66942 median=42993 p95=76924
+phase (us) first-max median p95
+policy 220 68 122
+contain+command 15052 75 154
+spawn-to-ready 50875 36795 67177
+ready-to-exit 852 915 5050
+total 66942 38489 70312
+before 1
+workers=1 batch us first=26849 median=17690 p95=30872
+phase (us) first-max median p95
+policy 130 66 115
+contain+command 8116 80 161
+spawn-to-ready 17745 16497 29813
+ready-to-exit 857 753 3693
+total 26849 17690 30872
+before 4
+workers=4 batch us first=59419 median=41501 p95=71371
+phase (us) first-max median p95
+policy 139 68 126
+contain+command 30751 68 131
+spawn-to-ready 31048 35839 64142
+ready-to-exit 1177 925 5669
+total 59135 36467 68584
+update 1
+workers=1 batch us first=58937 median=18385 p95=33159
+phase (us) first-max median p95
+policy 304 57 100
+contain+command 16140 58 119
+spawn-to-ready 39681 16851 31835
+ready-to-exit 2811 631 3328
+total 58937 18385 33159
+update 4
+workers=4 batch us first=64948 median=43578 p95=68340
+phase (us) first-max median p95
+policy 265 68 122
+contain+command 7493 76 125
+spawn-to-ready 56888 37036 60192
+ready-to-exit 3599 973 5048
+total 64945 38639 63379

@@ -1,0 +1,49 @@
+name: Runward checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      RUSTDOCFLAGS: -D warnings
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+      - run: rustup override set 1.98.1
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --all-features
+      - run: cargo doc --locked --no-deps --all-features
+      - run: cargo build --release --locked
+      - name: Check Windows report script and benchmark compatibility
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          [void][scriptblock]::Create((Get-Content -Raw scripts/verify-windows.ps1))
+          cargo run --locked --release --example measure
+      - name: Verify native Seatbelt enforcement
+        if: runner.os == 'macOS'
+        run: make native
+      - name: Verify native Linux containment enforcement
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" HOME="$PWD/target" make native
+      # Windows native verification requires a host with MXC PSEC denied-path support,
+      # which standard GitHub-hosted Windows runners do not provide.
+      - name: Verify package contents and rebuild
+        if: runner.os == 'Linux'
+        run: cargo package --locked
+      - run: git diff --exit-code -- Cargo.toml Cargo.lock
+

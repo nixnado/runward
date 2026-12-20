@@ -1,0 +1,55 @@
+[package]
+name = "runward"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/nixnado/runward"
+description = "Prepare contained process launches with platform-specific filesystem and network policies"
+
+readme = "README.md"
+exclude = [
+    ".cargo/",
+    ".github/",
+    "AGENTS.md",
+    "Makefile",
+    "scripts/",
+    "fuzz/",
+    "docs/*.csv",
+    "docs/*.txt",
+]
+keywords = ["sandbox", "isolation", "process", "agents"]
+categories = ["development-tools", "os"]
+
+[features]
+typescript = ["dep:ts-rs"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+ts-rs = { version = "12.0.1", features = ["no-serde-warnings"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.7"
+libc = "0.2"
+seccompiler = "0.5.0"
+
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = "1.2.0"
+tempfile = "3"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
