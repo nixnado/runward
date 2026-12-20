@@ -152,6 +152,24 @@ A `cargo-fuzz` harness for policy deserialization and containment preparation li
 cargo +nightly fuzz run policy_and_sbpl
 ```
 
+## Disclaimer
+
+Runward is provided **"as is"**, without warranties of any kind, express or
+implied. You install, configure, and use Runward and run commands, tools, or
+coding agents through it at your own risk.
+
+To the fullest extent permitted by law, the authors and contributors disclaim
+liability for damages arising from the use of Runward, including data loss,
+unintended file changes or command execution, security incidents, credential
+exposure, and model or API charges.
+
+OS-level containment and filesystem and network policies are best-effort
+safeguards. They cannot guarantee security or correctness. You are responsible
+for reviewing commands, permissions, environment variables, configurations,
+diffs, and patches before approving or applying them. Test your containment
+policy with disposable data before running untrusted workloads. See the
+[security model](SECURITY.md) for platform-specific limitations.
+
 ## License
 
 Copyright (c) 2026 nixnado. Licensed under the [Apache License, Version 2.0](LICENSE).
