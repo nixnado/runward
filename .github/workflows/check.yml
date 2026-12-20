@@ -38,7 +38,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap apparmor
+          # Match Runward's namespace probe, keeping stderr visible on failure.
+          probe() {
+            env -i /usr/bin/bwrap --die-with-parent --unshare-user --unshare-pid \
+              --ro-bind / / --proc /proc /usr/bin/bwrap --version
+          }
+          if ! probe; then
+            # Allow only the packaged executable on this disposable runner.
+            profile=$(mktemp)
+            cat > "$profile" <<'EOF'
+          abi <abi/4.0>,
+          profile runward-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -a "$profile"
+            trap 'sudo apparmor_parser -R "$profile" && rm -f "$profile"' EXIT
+            probe
+          fi
           RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" HOME="$PWD/target" make native
       # Windows native verification requires a host with MXC PSEC denied-path support,
       # which standard GitHub-hosted Windows runners do not provide.
