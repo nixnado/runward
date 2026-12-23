@@ -51,7 +51,7 @@ host, and the local proxy has no client authentication. Review the
 
 End-to-end launch overhead is the main cost most users notice:
 
-- **macOS (`aarch64`, Rust 1.100, release build)**: policy construction took **82-83 µs** median and Seatbelt profile generation took **38-39 µs** median in two earlier runs (83 hidden paths). Earlier minimal `sandbox-exec` verification took **~20.3 ms** median end to end (`sandbox-exec` adds ~12-13 ms per launch over an unsandboxed process), and the expanded two-mode native verification suite (which includes 1,400 ms of async escape/terminal waits) takes **~1.99 s** median.
+- **macOS (`aarch64`, Rust 1.100, release build)**: policy construction took **82-83 µs** median and Seatbelt profile generation took **38-39 µs** median in two earlier runs (83 hidden paths). Following links in the hidden list has since added [about 70 µs](PERFORMANCE.md#following-links-in-the-hidden-list) to policy construction. Earlier minimal `sandbox-exec` verification took **~20.3 ms** median end to end (`sandbox-exec` adds ~12-13 ms per launch over an unsandboxed process), and the expanded two-mode native verification suite (which includes 1,400 ms of async escape/terminal waits) takes **~1.99 s** median.
 - **Linux (`x86-64`)**: With home closure enabled, warm single-worker p95 through exit was 17.8–22.7 ms for `spawn_contained` and 20.6–32.8 ms for `contain` across [three runs each](PERFORMANCE.md#linux-with-home-closure).
 - **Windows (`x86-64`, experimental, one local machine)**: offline MXC parent-and-child verification took **242 ms** median; policy build took 206 µs median.
 

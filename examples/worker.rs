@@ -341,12 +341,42 @@ fn main() {
             fs::remove_file(&shm_probe).unwrap();
             assert!(std::path::Path::new("/dev/pts").is_dir());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some("links") => probe_links(),
+        #[cfg(target_os = "linux")]
+        Some("loader") => {
+            assert_eq!(env::var("LD_PRELOAD").ok(), env::args().nth(2));
+            assert!(env::vars().all(|(name, _)| !name.starts_with("RUNWARD_")));
+        }
         #[cfg(target_os = "linux")]
         Some("loopback-parent") => probe_loopback(false),
         #[cfg(target_os = "linux")]
         Some("loopback-child") => probe_loopback(true),
         _ => process::exit(2),
     }
+}
+
+/// No name for a credential reveals it, whether or not a link leads there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn probe_links() {
+    for name in [
+        "../.cargo/credentials.toml",
+        "../.cargo/config.toml",
+        "../.nuget/NuGet/NuGet.Config",
+        "../.npmrc",
+        "../dotfile",
+        "../../disk/credentials.toml",
+        "../../disk/NuGet.Config",
+        "../../disk/npmrc",
+    ] {
+        match fs::read(name) {
+            Ok(bytes) => assert!(bytes.is_empty(), "{name} was readable"),
+            Err(error) => assert!(denied::<()>(Err(error)), "{name}"),
+        }
+    }
+    assert_eq!(fs::read("../.cargo/allowed.txt").unwrap(), b"toolchain-ok");
+    fs::write("/dev/null", b"discarded").unwrap();
+    fs::write("links", b"workspace stays writable").unwrap();
 }
 
 #[cfg(target_os = "linux")]

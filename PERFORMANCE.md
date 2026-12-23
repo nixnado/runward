@@ -13,6 +13,25 @@ Each result is one run of 51 batches. Small differences can reflect host noise.
 | Command construction | 0.369 µs | 0.391 µs |
 | Standalone policy validation | — | 16.552 µs |
 
+### Following links in the hidden list
+
+Policy construction now looks up each hidden path so that a credential behind
+a link is hidden under its real name too. Three interleaved runs of
+`make bench` on an Apple M1 Pro, 2026-12-23, against `fbfd341`:
+
+| Operation | Before | After |
+| --- | --- | --- |
+| Policy construction, existing tmp | 62.0, 61.4, 59.2 µs | 130.7, 131.1, 130.9 µs |
+| Seatbelt profile | 40.2, 39.3, 39.3 µs | 39.7, 39.1, 41.2 µs |
+
+The fixture home is nearly empty. Each hidden path that exists costs one more
+path resolution. On Linux (aarch64 VM, kernel 6.17, Bubblewrap 0.11.0), 250
+interleaved launches of `/usr/bin/true` with one granted port had medians of
+19.26 ms before and 20.68 ms after for `spawn_contained`, and 20.98 ms and
+21.15 ms for `contain`. The p95 was 42 to 48 ms for every build, so these runs
+do not resolve a difference of this size. A send and receive pair on a local
+socket took 801 ns before and 808 ns after the added send rules.
+
 The native example separately reports wall time from launch preparation
 through parent and child exit. This includes the verification workload and
 any intentional timeout. A single run does not establish launch overhead.
