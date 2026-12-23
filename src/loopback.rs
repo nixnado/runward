@@ -13,7 +13,7 @@ use std::{
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream,
-        process::{CommandExt, ExitStatusExt},
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::Command,
@@ -30,6 +30,7 @@ pub(super) const SUPERVISOR: &str = "--runward-loopback";
 const WORKER: &str = "--runward-loopback-worker";
 const MAX_STREAMS: usize = 32;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
+const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 
 struct StreamSlot(Arc<AtomicUsize>);
 
@@ -129,8 +130,8 @@ fn start(mode: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<i32,
         if status.ruleset != RulesetStatus::FullyEnforced {
             return Err(Error::NotEnforced);
         }
-        super::install_filter(false)?;
-        return Err(Error::Io(Command::new(program).args(args).exec()));
+        super::install_filter(super::Network::Loopback)?;
+        return Err(super::exec_workload(&program, args));
     }
     let policy: Policy = serde_json::from_str(
         args.next()
@@ -171,7 +172,11 @@ fn start(mode: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<i32,
 
 fn accept(listener: TcpListener, active: Arc<AtomicUsize>) {
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { break };
+        // A client that gave up or a shortage of descriptors passes. Stopping would strand the run.
+        let Ok(stream) = stream else {
+            thread::sleep(ACCEPT_RETRY);
+            continue;
+        };
         let Some(slot) = StreamSlot::try_acquire(&active) else {
             continue;
         };
@@ -219,6 +224,25 @@ mod tests {
         drop(replacement);
         drop(slots);
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_failed_accept_does_not_stop_the_relay() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Every accept fails until a client is waiting, as it does while descriptors run out.
+        listener.set_nonblocking(true).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        thread::spawn(move || accept(listener, active));
+        thread::sleep(Duration::from_millis(100));
+        let mut client = TcpStream::connect(address).expect("the relay stopped listening");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // There is no relay socket here, so a served client is closed without data.
+        let end = client.read(&mut [0]);
+        assert!(!matches!(end, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
     #[test]

@@ -66,6 +66,8 @@ fn main() {
         }
         check_from_tmp();
         check_loopback();
+        check_loader_environment();
+        check_links();
     }
     #[cfg(windows)]
     for direct in [false, true] {
@@ -81,6 +83,7 @@ fn main() {
     {
         check(false, None);
         check(true, None);
+        check_links();
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     check(false);
@@ -514,6 +517,96 @@ fn check_from_tmp() {
     .unwrap();
     assert!(status.success(), "tmp-smoke workload failed: {status}");
     println!("Verified Linux program launch from under /tmp, /dev/shm, and /dev/pts");
+}
+
+/// Start the worker through both launch paths and return its output.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn outputs(launch: &Launch, policy: &Policy) -> [process::Output; 2] {
+    use process::Stdio;
+    let null = Stdio::null;
+    let child = runward::spawn_contained(
+        launch,
+        policy,
+        helper,
+        null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    );
+    let mut deferred = runward::contain(launch, policy, helper)
+        .and_then(|wrapped| wrapped.command())
+        .unwrap();
+    [
+        child.unwrap().wait_with_output().unwrap(),
+        deferred.stdin(null()).output().unwrap(),
+    ]
+}
+
+/// A home folder arranged by a dotfile manager or spread over disks: a toolchain, a credential and
+/// the program itself are links. Secrets stay hidden under every name and the program still starts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_links() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir_in(env::var_os("HOME").expect("HOME must be set")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (home, disk) = (root.join("home"), root.join("disk"));
+    let (work, scratch, state) = (home.join("work"), home.join("scratch"), home.join("state"));
+    let (bin, nuget) = (home.join("bin"), home.join(".nuget/NuGet"));
+    for path in [&disk, &work, &scratch, &state, &bin, &nuget] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for name in ["credentials.toml", "NuGet.Config", "npmrc"] {
+        fs::write(disk.join(name), b"secret-token").unwrap();
+    }
+    fs::write(disk.join("allowed.txt"), b"toolchain-ok").unwrap();
+    fs::write(home.join("dotfile"), b"secret-token").unwrap();
+    symlink(&disk, home.join(".cargo")).unwrap();
+    symlink(home.join("dotfile"), disk.join("config.toml")).unwrap();
+    symlink(disk.join("NuGet.Config"), nuget.join("NuGet.Config")).unwrap();
+    symlink(disk.join("npmrc"), home.join(".npmrc")).unwrap();
+    symlink("/dev/null", home.join(".bash_history")).unwrap();
+    // A file where the policy names a folder.
+    fs::write(home.join(".gradle"), b"").unwrap();
+    let program = bin.join("tool");
+    symlink(helper().unwrap().with_file_name("worker"), &program).unwrap();
+    let mode = Containment::Contained;
+    let policy = Policy::for_run(mode, &work, &scratch, &state, Some(&home), vec![]).unwrap();
+    let launch = Launch {
+        program,
+        args: vec!["links".into()],
+        cwd: work,
+        env: environment(&scratch),
+    };
+    for output in outputs(&launch, &policy) {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}: {errors}", output.status);
+    }
+    println!("Verified credentials behind links stay hidden and a linked program starts");
+}
+
+/// The dynamic loader names every preload it cannot open, once per program. Only the workload may
+/// honour one: earlier programs run outside the sandbox and would load code from the workspace.
+#[cfg(target_os = "linux")]
+fn check_loader_environment() {
+    let dir = tempfile::tempdir_in(env::var_os("HOME").expect("HOME must be set")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mode = Containment::Contained;
+    let policy = Policy::for_run(mode, &root, &root, &root, None, vec![]).unwrap();
+    let mut vars = environment(&root);
+    let preload = root.join("absent.so").display().to_string();
+    vars.push(("LD_PRELOAD".into(), preload.clone()));
+    let launch = Launch {
+        program: helper().unwrap().with_file_name("worker"),
+        args: vec!["loader".into(), preload.clone()],
+        cwd: root,
+        env: vars,
+    };
+    for output in outputs(&launch, &policy) {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}: {errors}", output.status);
+        let loads = errors.matches(&preload).count();
+        assert_eq!(loads, 1, "only the workload may load it: {errors}");
+    }
+    println!("Verified loader variables reach only the contained workload");
 }
 
 #[cfg(target_os = "linux")]

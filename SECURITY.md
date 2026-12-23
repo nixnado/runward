@@ -20,6 +20,11 @@ private copy controlled by a trusted host.
   components or dot segments.
 - Keep secrets out of arguments, environment, logs and policy fields. The
   wrapper transports policy and command arguments on the command line.
+- On Linux, variables that steer the dynamic loader or libc (`LD_*`,
+  `GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH` and `NLSPATH`) are carried to the
+  workload under a `RUNWARD_ENV_` prefix and restored only after restrictions
+  apply. Bubblewrap and the helper would otherwise load a workspace library
+  outside the sandbox. Do not add such variables to the returned launch or command.
 - Use `spawn_contained` or run only the command returned by `contain`. Check prerequisites and verify enforcement for
   the actual policy. A successful build, availability check or child exit
   alone does not establish containment.
@@ -51,6 +56,13 @@ be opened, which would capture what the user types into another window; a
 terminal passed to the run as an inherited descriptor, and `/dev/tty`, keep
 working.
 
+On macOS and Linux, policy construction follows links in the hidden list and
+also hides the real path, so a toolchain folder or credential kept outside the
+home directory and linked into it stays covered. This happens when the policy
+is built. On Linux, masks are applied when the run starts: a credential file
+created or replaced inside a reopened toolchain folder during a run can become
+visible to it. Do not log in to a registry while a run is active.
+
 These limits are visible to some tools on macOS:
 
 - GUI applications, GPU and Metal work (IOKit), and file watchers that rely on
@@ -77,7 +89,7 @@ write warning on stderr because `xcrun` ignores `TMPDIR`.
 Linux mounts a private `/dev/shm` tmpfs (isolated from the host and discarded
 on exit) so POSIX shared memory and tools like Python `multiprocessing` work.
 Neither guarantees that every sensitive file outside the home directory is
-hidden: on macOS, `/Users/Shared` and `/Volumes` remain readable; on Linux,
+hidden: on macOS, `/Users/Shared`, `/Volumes` and `/private/tmp` remain readable; on Linux,
 `/mnt`, `/media`, and other users' world-readable home directories remain
 readable. Provide the real home path when building a policy. Windows
 (experimental, not yet verified in CI) restricts reads to the runtime, the
@@ -93,7 +105,10 @@ while seccomp blocks UDP. Static binaries or runtimes that ignore `RES_OPTIONS`
 (such as Go's pure-Go resolver, musl binaries, or Node `c-ares` calls) will
 fail DNS resolution in Linux `Contained` mode unless routed via
 `contain_loopback` or run in `ContainedOnline`.
-[Landlock TCP rules](https://docs.kernel.org/userspace-api/landlock.html)
+The Linux filter also refuses TCP Fast Open sends, which connect without the
+check Landlock relies on, and `listen`, which would otherwise open a port on
+an unbound socket (`contain_loopback` runs may still listen inside their own
+network). [Landlock TCP rules](https://docs.kernel.org/userspace-api/landlock.html)
 filter by port. They do not verify DNS traffic or destination identity. On Linux,
 `contain_loopback` isolates the workload in a fresh network namespace (`lo` only)
 and relays a single loopback TCP port (bound on `127.0.0.1` and, when available,
@@ -139,6 +154,12 @@ offline workloads. It verifies that live parent and child file handles are
 released and that the other workloads continue. A forced stop can leave a
 launcher in scratch. The host remains responsible for cleanup and for
 testing its own cancellation strategy.
+
+On macOS and Linux the native checks also launch a linked program from a home
+folder whose toolchain and credentials are links, and read each credential by
+every name. On Linux they confirm that only the workload honours `LD_PRELOAD`.
+Unit tests apply the Landlock and seccomp rules to a thread and check Fast Open
+and `listen` against real listeners.
 
 Supply only intended descriptors and streams to the child. Socket
 creation rules do not revoke existing connections.

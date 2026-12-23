@@ -521,6 +521,19 @@ fn hidden_in_home(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
+/// The real names of hidden places reached through a link, such as `~/.cargo` moved to another
+/// disk. A closed home folder does not cover them. Devices are left alone, since a history file is
+/// often linked to `/dev/null`. A path that cannot be resolved here has nothing to add.
+#[cfg(unix)]
+fn link_targets(hidden: &[PathBuf]) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    hidden
+        .iter()
+        .filter(|path| fs::metadata(path).is_ok_and(|m| !m.file_type().is_char_device()))
+        .filter_map(|path| fs::canonicalize(path).ok().filter(|real| real != path))
+        .collect()
+}
+
 /// Canonicalize `path`, or canonicalize its deepest existing ancestor and re-attach
 /// the non-existent tail so symlinks like `/tmp` -> `/private/tmp` still resolve.
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -719,6 +732,9 @@ impl Policy {
                 hidden.extend(hidden_in_home(&home));
                 #[cfg(not(windows))]
                 hidden.extend(HIDDEN_IN_HOME.iter().map(|entry| home.join(entry)));
+                // ProcessContainer refuses reads outside its grants, so Windows needs no more.
+                #[cfg(unix)]
+                hidden.extend(link_targets(&hidden));
                 closed_home(&home)
             }
             None => (Vec::new(), Vec::new()),
@@ -805,6 +821,15 @@ pub fn contain(
                 .any(|closed| program.starts_with(closed))
         {
             policy.open.push(program);
+        }
+        // A link to the program must resolve too, wherever it leads.
+        if policy
+            .closed
+            .iter()
+            .any(|closed| launch.program.starts_with(closed))
+            && launch.program.is_symlink()
+        {
+            policy.open.push(launch.program.clone());
         }
         let mut args = vec!["-p".to_owned(), profile(&policy)?];
         args.push(launch.program.display().to_string());
