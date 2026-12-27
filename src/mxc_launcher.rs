@@ -22,7 +22,13 @@ fn run() -> io::Result<i32> {
     Ok(command.args(args).status()?.code().unwrap_or(125))
 }
 
+mod probe;
+
 fn main() {
+    let mut arguments = env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(std::ffi::OsStr::new(probe::ARGUMENT)) {
+        process::exit(probe::probe(arguments).map_or(125, |()| 0));
+    }
     match run() {
         Ok(code) => process::exit(code),
         Err(error) => {

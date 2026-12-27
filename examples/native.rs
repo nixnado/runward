@@ -191,6 +191,16 @@ fn check(
     #[cfg(windows)]
     let (home, denied) = {
         fs::write(root.join(".netrc"), b"synthetic").unwrap();
+        // The real credential is inside a writable grant.
+        fs::write(work.join("credentials.toml"), b"synthetic").unwrap();
+        assert!(
+            process::Command::new("cmd.exe")
+                .current_dir(dir.path())
+                .args(["/d", "/c", "mklink", "/J", ".cargo", "work"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let denied = listener();
         (Some(root.as_path()), denied)
     };

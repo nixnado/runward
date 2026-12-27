@@ -29,6 +29,7 @@ use std::{
 };
 /// Resolve executables for a trusted host.
 mod isolated;
+mod probe;
 pub mod program;
 mod prove;
 
@@ -310,8 +311,8 @@ pub fn helper_entry() -> Option<i32> {
     if let Some(code) = linux::loopback::dispatch(&mode, &mut arguments) {
         return Some(code);
     }
-    if mode == prove::ARGUMENT {
-        return Some(prove::probe(arguments).map_or(125, |()| 0));
+    if mode == probe::ARGUMENT {
+        return Some(probe::probe(arguments).map_or(125, |()| 0));
     }
     if mode != HELPER_ARGUMENT && mode != WRAPPER_ARGUMENT {
         return None;
@@ -832,7 +833,7 @@ impl Policy {
                 hidden.extend(hidden_in_home(&home));
                 #[cfg(not(windows))]
                 hidden.extend(HIDDEN_IN_HOME.iter().map(|entry| home.join(entry)));
-                // ProcessContainer refuses reads outside its grants, so Windows needs no more.
+                // Windows resolves hidden paths when building the MXC request.
                 #[cfg(unix)]
                 hidden.extend(link_targets(&hidden));
                 closed_home(&home)

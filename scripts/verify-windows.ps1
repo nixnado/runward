@@ -26,6 +26,7 @@ try {
     Invoke-Check rustc @('-Vv')
     Invoke-Check cargo @('test', '--locked')
     Invoke-Check cargo @('test', '--locked', '--all-features')
+    Invoke-Check cargo @('test', '--locked', '--release', '--test', 'windows_proof', '--', '--ignored')
     Invoke-Check cargo @('build', '--locked', '--release', '--example', 'worker', '--example', 'native')
     $native = @('run', '--locked', '--release', '--example', 'native')
     $native += @('--', "--lifecycle=$LifecycleSeconds")

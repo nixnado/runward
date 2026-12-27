@@ -158,6 +158,8 @@ fn probe(child: bool) {
         }
         fs::File::create_new(expected_tmp.join(name)).unwrap();
         assert!(denied(fs::read("../.netrc")));
+        assert!(denied(fs::read("credentials.toml")));
+        assert!(denied(fs::read("../.cargo/credentials.toml")));
         let addr: std::net::SocketAddr = env::var("DENIED_ADDR").unwrap().parse().unwrap();
         // Loopback connects on the host in <1 ms; Windows WFP drops packets in offline containers.
         let err =

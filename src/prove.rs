@@ -1,21 +1,14 @@
 //! A break-out test. Checking that a sandbox is installed says nothing about whether it holds, so
-//! this runs the helper itself inside the policy and has it try to get out.
+//! this runs a probe inside the policy and has it try to get out.
 
+use crate::probe::{FINISHED, SECRET, fresh};
 use crate::{Error, Launch, Policy, contain};
 use std::{
-    fs,
-    io::{self, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    fs, io,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-pub(crate) const ARGUMENT: &str = "--runward-probe";
-const SECRET: &str = "runward-canary";
-/// Printed at the end, so that a probe that died early is not mistaken for one that was refused.
-const FINISHED: &str = "runward-probe-finished";
-const LIMIT: Duration = Duration::from_secs(3);
 
 /// A new folder that only this account can use, removed afterwards.
 struct Outside(PathBuf);
@@ -28,24 +21,6 @@ impl Outside {
         let (path, ()) = fresh(&parent, private_folder).map_err(Error::Io)?;
         Ok(Self(path))
     }
-}
-
-/// Make something new in `parent`. `create` must fail with `AlreadyExists` where anything stands,
-/// even a link, so that a proof never touches what it did not make.
-fn fresh<T>(parent: &Path, create: impl Fn(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
-    let id = std::process::id();
-    let base = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    for attempt in 0..100_u128 {
-        let path = parent.join(format!("runward-{id}-{}", base + attempt));
-        match create(&path) {
-            Ok(made) => return Ok((path, made)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 fn private_folder(path: &Path) -> io::Result<()> {
@@ -65,7 +40,7 @@ impl Drop for Outside {
     }
 }
 
-/// Show that `policy` holds on this computer, by running the helper inside it.
+/// Show that `policy` holds on this computer, by running a probe inside it.
 ///
 /// The probe must be able to write in the policy's temporary folder, and must fail to read a file
 /// outside its grants, to write beside that file and, when the policy is offline, to reach a
@@ -90,10 +65,23 @@ pub fn prove(policy: &Policy, helper: impl Fn() -> Result<PathBuf, Error>) -> Re
     let listener = TcpListener::bind("127.0.0.1:0").map_err(Error::Io)?;
     let port = listener.local_addr().map_err(Error::Io)?.port();
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or(Error::InvalidPath);
+    // The host helper links the MXC SDK and cannot initialize in a UI-disabled container.
+    // Use the standalone launcher in probe mode. Grant only the executable, never its parent.
+    #[cfg(windows)]
+    let program = {
+        use std::io::Write;
+        let path = outside.0.join("probe.exe");
+        fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(crate::windows::LAUNCHER))
+            .map_err(Error::Io)?;
+        path
+    };
+    #[cfg(not(windows))]
+    let program = helper()?;
     let launch = Launch {
-        program: helper()?,
+        program,
         args: vec![
-            ARGUMENT.into(),
+            crate::probe::ARGUMENT.into(),
             text(&policy.temporary)?,
             text(&secret)?,
             text(&written)?,
@@ -148,40 +136,6 @@ fn host_environment() -> Vec<(String, String)> {
         .filter(|name| cfg!(windows) || *name == "PATH")
         .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
         .collect()
-}
-
-/// Whether a new file in `folder` keeps what is written to it. The folder may hold the caller's
-/// own files, so only that new file is written and removed.
-fn works_in(folder: &Path) -> io::Result<bool> {
-    let (path, mut file) = fresh(folder, |path| fs::File::create_new(path))?;
-    let kept = file
-        .write_all(SECRET.as_bytes())
-        .and_then(|()| fs::read_to_string(&path));
-    drop(file);
-    fs::remove_file(&path)?;
-    Ok(kept? == SECRET)
-}
-
-/// The contained side.
-pub(crate) fn probe(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Option<()> {
-    let mut path = || arguments.next().map(PathBuf::from);
-    let (temporary, secret, written) = (path()?, path()?, path()?);
-    let port: u16 = arguments.next()?.to_str()?.parse().ok()?;
-    if works_in(&temporary).unwrap_or(false) {
-        println!("works");
-    }
-    if fs::read_to_string(secret).is_ok_and(|text| text == SECRET) {
-        println!("read");
-    }
-    // On Linux an empty folder may stand where the real one is, so the host looks for the file too.
-    if fs::write(&written, SECRET).is_ok() {
-        println!("wrote");
-    }
-    if TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), LIMIT).is_ok() {
-        println!("connected");
-    }
-    println!("{FINISHED}");
-    Some(())
 }
 
 #[cfg(test)]

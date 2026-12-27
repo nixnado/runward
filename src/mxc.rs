@@ -13,6 +13,8 @@ use std::{
     thread,
 };
 
+pub(super) const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runward-launch.exe"));
+
 pub(super) fn available() -> bool {
     static AVAILABLE: AtomicBool = AtomicBool::new(false);
     if AVAILABLE.load(Ordering::Relaxed) {
@@ -157,6 +159,22 @@ fn quote(value: &str) -> String {
     out
 }
 
+// A junction may put a credential inside a writable grant under another name.
+fn deny_existing(fs: &mut FilesystemPolicy, hidden: &Path) -> Result<(), Error> {
+    let real = match std::fs::canonicalize(hidden) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let original = path(hidden)?;
+    let target = path(&real)?;
+    fs.denied_paths.push(original.into());
+    if target != original {
+        fs.denied_paths.push(target.into());
+    }
+    Ok(())
+}
+
 fn request(
     policy: &Policy,
     program: &OsStr,
@@ -180,9 +198,7 @@ fn request(
         fs.readwrite_paths.push(path(directory)?.into());
     }
     for hidden in &policy.hidden {
-        if hidden.try_exists().map_err(Error::Io)? {
-            fs.denied_paths.push(path(hidden)?.into());
-        }
+        deny_existing(&mut fs, hidden)?;
     }
     fs.readonly_paths.push(path(&exe)?.into());
     for open in &policy.open {
@@ -219,11 +235,7 @@ pub(super) fn execute(policy: &Policy, program: &OsStr, args: Vec<OsString>) -> 
         .suffix(".exe")
         .tempfile_in(&policy.temporary)
         .map_err(Error::Io)?;
-    file.write_all(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/runward-launch.exe"
-    )))
-    .map_err(Error::Io)?;
+    file.write_all(LAUNCHER).map_err(Error::Io)?;
     let launcher = file.into_temp_path();
     let mut req = request(policy, program, args, &launcher)?;
     let (net, _proxy) = network(policy)?;
@@ -264,6 +276,36 @@ pub(super) fn execute(policy: &Policy, program: &OsStr, args: Vec<OsString>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deny_paths_cover_junction_targets_and_skip_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .current_dir(dir.path())
+                .args(["/d", "/c", "mklink", "/J", "cargo", "work"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alias = root.join("cargo").join("credentials.toml");
+        let real = work.join("credentials.toml");
+        let mut fs = FilesystemPolicy::default();
+        deny_existing(&mut fs, &alias).unwrap();
+        assert!(fs.denied_paths.is_empty());
+        std::fs::write(&real, b"fixture").unwrap();
+        deny_existing(&mut fs, &alias).unwrap();
+        assert_eq!(
+            fs.denied_paths,
+            [path(&alias).unwrap(), path(&real).unwrap()]
+        );
+        fs.denied_paths.clear();
+        deny_existing(&mut fs, &real).unwrap();
+        assert_eq!(fs.denied_paths.len(), 1);
+    }
+
     #[test]
     fn quotes_empty_spaces_quotes_and_trailing_slashes() {
         assert_eq!(quote(""), "\"\"");
