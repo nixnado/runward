@@ -734,3 +734,75 @@ fn worker_accepts_mxc_package_temp_and_rejects_escapes() {
         assert!(!temp::verify_directory(&canonical, &link).unwrap());
     }
 }
+
+#[test]
+fn program_lookup_accepts_names_and_refuses_paths() {
+    let known = if cfg!(windows) { "cmd" } else { "sh" };
+    let found = program::find_program(known).unwrap();
+    assert!(found.is_absolute());
+    // The platform's executable suffix may be given or left out.
+    let full = format!("{known}{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(program::find_program(&full).unwrap(), found);
+    // Joining these to a PATH folder would leave it.
+    let absolute = found.to_str().unwrap();
+    let parent = found.parent().unwrap();
+    let climb = format!(
+        "../{}/{full}",
+        parent.file_name().unwrap().to_str().unwrap()
+    );
+    for bad in [
+        "", ".", "..", "./sh", "sh/", "sub/sh", "a\0b", absolute, &climb,
+    ] {
+        assert_eq!(program::find_program(bad), None, "{bad:?}");
+    }
+    assert_eq!(program::find_program("runward-no-such-program"), None);
+}
+
+/// A toolchain folder moved to another disk and linked from the home folder is readable under its
+/// real name, which the home folder's closure does not cover.
+#[cfg(unix)]
+#[test]
+fn credentials_behind_links_are_hidden_under_their_real_names() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (home, disk, work) = (root.join("home"), root.join("disk"), root.join("work"));
+    for path in [&home, &disk, &work] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(disk.join("credentials.toml"), b"secret").unwrap();
+    fs::write(disk.join("npmrc"), b"secret").unwrap();
+    symlink(&disk, home.join(".cargo")).unwrap();
+    symlink("../disk/npmrc", home.join(".npmrc")).unwrap();
+    symlink("/dev/null", home.join(".bash_history")).unwrap();
+    symlink("missing", home.join(".netrc")).unwrap();
+    symlink(".pypirc", home.join(".pypirc")).unwrap();
+    fs::create_dir(home.join(".ssh")).unwrap();
+    let mode = Containment::ContainedOnline;
+    let policy =
+        Policy::for_run(mode, &work, &work, &root.join("state"), Some(&home), vec![]).unwrap();
+    policy.validate().unwrap();
+    for name in [
+        ".cargo/credentials.toml",
+        ".npmrc",
+        ".bash_history",
+        ".netrc",
+        ".pypirc",
+        ".ssh",
+    ] {
+        assert!(policy.hidden.contains(&home.join(name)), "{name}");
+    }
+    let mut outside: Vec<_> = policy
+        .hidden
+        .iter()
+        .filter(|path| !path.starts_with(&home) && **path != root.join("state"))
+        .collect();
+    outside.sort();
+    // The device is not a secret, and hiding it would break every program that uses it.
+    assert_eq!(
+        outside,
+        [&disk.join("credentials.toml"), &disk.join("npmrc")]
+    );
+    let ssh = home.join(".ssh");
+    assert_eq!(policy.hidden.iter().filter(|path| **path == ssh).count(), 1);
+}

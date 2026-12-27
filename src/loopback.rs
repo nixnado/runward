@@ -8,28 +8,31 @@ use landlock::{
 };
 use std::{
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream},
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream,
-        process::{CommandExt, ExitStatusExt},
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const SOCKET: &str = "/run/runward-relay";
 pub(super) const SUPERVISOR: &str = "--runward-loopback";
 const WORKER: &str = "--runward-loopback-worker";
 const MAX_STREAMS: usize = 32;
+/// How long a stream may stay silent in both directions.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
+const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 
 struct StreamSlot(Arc<AtomicUsize>);
 
@@ -87,6 +90,16 @@ pub(super) fn namespace() -> Result<u64, Error> {
         .map_err(|_| Error::Unavailable)
 }
 
+/// Whether this network has a loopback interface and nothing else.
+pub(super) fn alone() -> Result<bool, Error> {
+    let interfaces = fs::read_to_string("/proc/self/net/dev").map_err(|_| Error::Unavailable)?;
+    let mut devices = interfaces
+        .lines()
+        .skip(2)
+        .map(|row| row.split_once(':').map(|(name, _)| name.trim()));
+    Ok(devices.next() == Some(Some("lo")) && devices.next().is_none())
+}
+
 pub(crate) fn dispatch(mode: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<i32> {
     if mode != SUPERVISOR && mode != WORKER {
         return None;
@@ -99,16 +112,7 @@ fn start(mode: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<i32,
         .next()
         .and_then(|s| s.to_str()?.parse::<u64>().ok())
         .ok_or(Error::Unavailable)?;
-    let interfaces = fs::read_to_string("/proc/self/net/dev").map_err(|_| Error::Unavailable)?;
-    let mut devices = interfaces
-        .lines()
-        .skip(2)
-        .map(|row| row.split_once(':').map(|(name, _)| name.trim()));
-    if origin == 0
-        || namespace()? == origin
-        || devices.next() != Some(Some("lo"))
-        || devices.next().is_some()
-    {
+    if origin == 0 || namespace()? == origin || !alone()? {
         return Err(Error::Unavailable);
     }
     if mode == WORKER {
@@ -129,8 +133,8 @@ fn start(mode: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<i32,
         if status.ruleset != RulesetStatus::FullyEnforced {
             return Err(Error::NotEnforced);
         }
-        super::install_filter(false)?;
-        return Err(Error::Io(Command::new(program).args(args).exec()));
+        super::install_filter(super::Network::Loopback)?;
+        return Err(super::exec_workload(&program, args));
     }
     let policy: Policy = serde_json::from_str(
         args.next()
@@ -171,7 +175,11 @@ fn start(mode: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<i32,
 
 fn accept(listener: TcpListener, active: Arc<AtomicUsize>) {
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { break };
+        // A client that gave up or a shortage of descriptors passes. Stopping would strand the run.
+        let Ok(stream) = stream else {
+            thread::sleep(ACCEPT_RETRY);
+            continue;
+        };
         let Some(slot) = StreamSlot::try_acquire(&active) else {
             continue;
         };
@@ -182,20 +190,49 @@ fn accept(listener: TcpListener, active: Arc<AtomicUsize>) {
     }
 }
 
-fn forward(mut client: TcpStream) -> io::Result<()> {
+fn forward(client: TcpStream) -> io::Result<()> {
     let _ = client.set_nodelay(true);
-    let _ = client.set_read_timeout(Some(STREAM_TIMEOUT));
-    let _ = client.set_write_timeout(Some(STREAM_TIMEOUT));
-    let mut relay = UnixStream::connect(SOCKET)?;
-    let _ = relay.set_read_timeout(Some(STREAM_TIMEOUT));
-    let _ = relay.set_write_timeout(Some(STREAM_TIMEOUT));
-    let mut read = client.try_clone()?;
-    let mut write = relay.try_clone()?;
+    relay(client, UnixStream::connect(SOCKET)?, STREAM_TIMEOUT)
+}
+
+/// Copy until `from` ends or the whole stream has been silent for `idle`. One quiet direction is
+/// normal while the other carries a long upload or response.
+fn pump(
+    mut from: impl Read,
+    mut to: impl Write,
+    active: &Mutex<Instant>,
+    idle: Duration,
+) -> io::Result<()> {
+    let last = || active.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                *last() = Instant::now();
+                to.write_all(&buffer[..count])?;
+            }
+            Err(error) => match error.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut if last().elapsed() < idle => {}
+                _ => return Err(error),
+            },
+        }
+    }
+}
+
+fn relay(client: TcpStream, relay: UnixStream, idle: Duration) -> io::Result<()> {
+    client.set_read_timeout(Some(idle))?;
+    client.set_write_timeout(Some(idle))?;
+    relay.set_read_timeout(Some(idle))?;
+    relay.set_write_timeout(Some(idle))?;
+    let active = Arc::new(Mutex::new(Instant::now()));
+    let (read, write, sending) = (client.try_clone()?, relay.try_clone()?, active.clone());
     let sender = thread::Builder::new().spawn(move || {
-        let _ = io::copy(&mut read, &mut write);
+        let _ = pump(&read, &write, &sending, idle);
         let _ = write.shutdown(Shutdown::Write);
     })?;
-    let _ = io::copy(&mut relay, &mut client);
+    let _ = pump(&relay, &client, &active, idle);
     let _ = client.shutdown(Shutdown::Both);
     let _ = relay.shutdown(Shutdown::Both);
     let _ = sender.join();
@@ -219,6 +256,69 @@ mod tests {
         drop(replacement);
         drop(slots);
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    /// The two outer ends of a relayed stream, and a handle that ends with the relay.
+    fn relayed(idle: Duration) -> (TcpStream, UnixStream, thread::JoinHandle<io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, inner) = UnixStream::pair().unwrap();
+        let accepted = listener.accept().unwrap().0;
+        let limit = Some(Duration::from_secs(10));
+        client.set_read_timeout(limit).unwrap();
+        server.set_read_timeout(limit).unwrap();
+        let worker = thread::spawn(move || relay(accepted, inner, idle));
+        (client, server, worker)
+    }
+
+    #[test]
+    fn one_quiet_direction_does_not_end_an_active_stream() {
+        const IDLE: Duration = Duration::from_millis(200);
+        // Traffic for several idle periods, one way at a time.
+        fn drip(from: &mut impl Write, to: &mut impl Read) {
+            for _ in 0..12 {
+                from.write_all(b"x").unwrap();
+                to.read_exact(&mut [0]).unwrap();
+                thread::sleep(IDLE / 4);
+            }
+        }
+        let (mut client, mut server, worker) = relayed(IDLE);
+        drip(&mut server, &mut client);
+        drip(&mut client, &mut server);
+        // Neither side was told that the other had finished.
+        server.write_all(b"end").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut end = String::new();
+        client.read_to_string(&mut end).unwrap();
+        assert_eq!(end, "end");
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_silent_stream_is_released() {
+        let (mut client, mut server, worker) = relayed(Duration::from_millis(100));
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_failed_accept_does_not_stop_the_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Every accept fails until a client is waiting, as it does while descriptors run out.
+        listener.set_nonblocking(true).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        thread::spawn(move || accept(listener, active));
+        thread::sleep(Duration::from_millis(100));
+        let mut client = TcpStream::connect(address).expect("the relay stopped listening");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // There is no relay socket here, so a served client is closed without data.
+        let end = client.read(&mut [0]);
+        assert!(!matches!(end, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
     #[test]

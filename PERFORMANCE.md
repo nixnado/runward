@@ -13,6 +13,51 @@ Each result is one run of 51 batches. Small differences can reflect host noise.
 | Command construction | 0.369 µs | 0.391 µs |
 | Standalone policy validation | — | 16.552 µs |
 
+### Following links in the hidden list
+
+Policy construction now looks up each hidden path so that a credential behind
+a link is hidden under its real name too. Three interleaved runs of
+`make bench` on an Apple M1 Pro, 2026-12-23, against `fbfd341`:
+
+| Operation | Before | After |
+| --- | --- | --- |
+| Policy construction, existing tmp | 62.0, 61.4, 59.2 µs | 130.7, 131.1, 130.9 µs |
+| Seatbelt profile | 40.2, 39.3, 39.3 µs | 39.7, 39.1, 41.2 µs |
+
+The fixture home is nearly empty. Each hidden path that exists costs one more
+path resolution. On Linux (aarch64 VM, kernel 6.17, Bubblewrap 0.11.0), 250
+interleaved launches of `/usr/bin/true` with one granted port had medians of
+19.26 ms before and 20.68 ms after for `spawn_contained`, and 20.98 ms and
+21.15 ms for `contain`. The p95 was 42 to 48 ms for every build, so these runs
+do not resolve a difference of this size. A send and receive pair on a local
+socket took 801 ns before and 808 ns after the added send rules.
+
+### Links at launch and the Apple tool cache
+
+Measured on 2026-12-24 against `ba1dd15`, two interleaved runs each. macOS is
+version 27.2 on Apple silicon. Linux is an aarch64 VM with kernel 6.17 and
+Bubblewrap 0.12.0.
+
+| Operation | Before | After |
+| --- | --- | --- |
+| macOS `contain` preparation | 68.5, 72.0 µs | 184.0, 194.7 µs |
+| Linux Bubblewrap arguments | 383.2, 368.9 µs | 114.7, 113.8 µs |
+| Loopback relay, 1 GiB one way | 1.75, 1.96 GiB/s | 2.09, 2.32 GiB/s |
+
+macOS now follows links in the policy at every launch. Linux no longer compares
+hidden paths with toolchain folders that do not exist. Linux launch times did not
+change measurably.
+
+Inside the macOS sandbox, `/usr/bin/git --version` took 1.8 s and
+`/usr/bin/python3 -c 0` took 2.2 s (medians of five) because the shims could not
+read their lookup cache. With that file readable they take 36 ms and 69 ms once
+the host has run each tool with the workload's `HOME`, and 158 ms and 229 ms
+before that. Calling the tools by
+their real path was never affected.
+
+A search, a parse of 4,007 files and a file listing over Home Assistant (11,333
+Python files) gave the same results inside and outside the sandbox on both systems.
+
 The native example separately reports wall time from launch preparation
 through parent and child exit. This includes the verification workload and
 any intentional timeout. A single run does not establish launch overhead.
@@ -443,3 +488,35 @@ print(", ".join(f"{t:.2f}" for t in times))
 print(f"median={s[5]:.2f} ms")
 '
 ```
+
+## More credential places
+
+On 2026-12-26 the hidden list grew from 87 to 116 paths in the benchmark. The
+same benchmark was built with and without the new entries and run five times
+each, alternating, on macOS (`aarch64`). Other builds kept the machine busy, so
+the table gives the lowest of the five medians, and small differences mean little.
+
+| Operation | 87 paths | 116 paths |
+| --- | ---: | ---: |
+| Build a policy | 142 µs | 185 µs |
+| Generate the Seatbelt profile | 57 µs | 81 µs |
+| `contain` | 214 µs | 345 µs |
+
+Instructions retired for the whole benchmark, which load affects less, rose 18%.
+Together that is under 0.2 ms per launch, against about 20 ms for a minimal
+`sandbox-exec` launch measured earlier.
+
+## Isolated runs from an empty root on Linux
+
+`Policy::isolated` used to mount the whole disk and close each folder at the top by name. It now
+mounts only the named places into an empty root. Release builds of the `runward` command from before
+and after ran `/bin/true` 200 times each, alternating after 10 warm-up pairs, in a Debian 13 arm64
+container on kernel 6.17 with Bubblewrap 0.12.0.
+
+| Build | Median | p95 |
+|---|---:|---:|
+| Before | 53.91 ms | 94.29 ms |
+| After | 46.26 ms | 97.18 ms |
+
+The virtual machine was shared with other work, so this shows only that the launch did not get
+measurably slower.

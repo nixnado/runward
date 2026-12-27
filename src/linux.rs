@@ -1,6 +1,6 @@
 use std::{
     ffi::{OsStr, OsString},
-    os::unix::process::CommandExt,
+    os::unix::{fs::FileTypeExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -186,18 +186,63 @@ pub(super) fn contain(
             (backend, mount_command(launch, policy, &helper, &cwd, None)?)
         }
     };
+    Ok(Launch {
+        program,
+        args,
+        env: sandbox_environment(launch, policy)?,
+        cwd: launch.cwd.clone(),
+    })
+}
+
+/// Marks a variable that only the workload may see under its own name.
+const WITHHELD: &str = "RUNWARD_ENV_";
+
+/// Whether the dynamic loader or libc may load code or data named by this variable. Bubblewrap and
+/// the outer helper run before the sandbox exists, so a library in the workspace would escape it.
+fn steers_loader(name: &str) -> bool {
+    name.starts_with("LD_")
+        || matches!(
+            name,
+            "GCONV_PATH" | "GLIBC_TUNABLES" | "LOCPATH" | "NLSPATH"
+        )
+}
+
+fn sandbox_environment(launch: &Launch, policy: &Policy) -> Result<Vec<(String, String)>, Error> {
     let mut env = launch.env.clone();
     env.retain(|(name, _)| !matches!(name.as_str(), "TMPDIR" | "RES_OPTIONS"));
+    for (name, _) in &mut env {
+        if steers_loader(name) {
+            name.insert_str(0, WITHHELD);
+        }
+    }
     env.push(("TMPDIR".into(), text(&policy.temporary)?));
     if !policy.network_open {
         env.push(("RES_OPTIONS".into(), "use-vc".into()));
     }
-    Ok(Launch {
-        program,
-        args,
-        env,
-        cwd: launch.cwd.clone(),
-    })
+    Ok(env)
+}
+
+/// Give withheld variables their own names again, for the workload alone. Any other name under the
+/// prefix came from the host and stays as it is.
+fn restore_environment(
+    command: &mut Command,
+    variables: impl Iterator<Item = (OsString, OsString)>,
+) {
+    for (withheld, value) in variables {
+        if let Some(name) = withheld.to_str().and_then(|n| n.strip_prefix(WITHHELD))
+            && steers_loader(name)
+        {
+            command.env(name, value).env_remove(&withheld);
+        }
+    }
+}
+
+/// Replace this process with the workload. Restrictions must already be in place.
+fn exec_workload(program: &OsStr, arguments: impl IntoIterator<Item = OsString>) -> Error {
+    let mut command = Command::new(program);
+    command.args(arguments);
+    restore_environment(&mut command, std::env::vars_os());
+    Error::Io(command.exec())
 }
 
 pub(super) fn wrap(
@@ -223,6 +268,41 @@ fn bubblewrap_args(launch: &Launch, policy: &Policy) -> Result<Vec<String>, Erro
     mount_command(launch, policy, &helper, &launch.cwd, None)
 }
 
+/// A file standing where a folder was expected means the path below it is absent too.
+fn is_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
+
+/// A reopened folder that is itself a link, which shows its target under another name.
+struct LinkedFolder {
+    name: PathBuf,
+    real: PathBuf,
+}
+
+/// Where a hidden path can be seen inside the sandbox. Bubblewrap cannot mount on a link whose
+/// target is absent there, so a link is followed on the host first. Its target may show under its
+/// real name, and under the name of every linked folder that contains it or lies inside it.
+fn visible_places(path: &Path, linked: &[LinkedFolder]) -> Result<Vec<PathBuf>, Error> {
+    let real = match path.metadata() {
+        Ok(metadata) if metadata.file_type().is_char_device() => return Ok(vec![]),
+        Ok(_) => std::fs::canonicalize(path).map_err(Error::Io)?,
+        Err(error) if is_absent(&error) => return Ok(vec![]),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let mut places = Vec::with_capacity(1 + linked.len());
+    for folder in linked {
+        if let Ok(tail) = real.strip_prefix(&folder.real) {
+            // Joining an empty tail would add a trailing slash.
+            places.push(folder.name.components().chain(tail.components()).collect());
+        } else if folder.real.starts_with(&real) {
+            places.push(folder.name.clone());
+        }
+    }
+    places.push(real);
+    Ok(places)
+}
+
 fn mask_path(
     path: &Path,
     args: &mut Vec<String>,
@@ -231,7 +311,7 @@ fn mask_path(
     let value = text(path)?;
     let metadata = match path.metadata() {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if is_absent(&error) => return Ok(()),
         Err(error) => return Err(Error::Io(error)),
     };
     if metadata.is_dir() {
@@ -251,7 +331,7 @@ fn reopen_path(path: &Path, args: &mut Vec<String>) -> Result<(), Error> {
             args.extend(["--ro-bind".into(), value.clone(), value]);
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if is_absent(&error) => Ok(()),
         Err(error) => Err(Error::Io(error)),
     }
 }
@@ -292,6 +372,22 @@ fn rebind_resolv_conf(resolv_path: &Path, args: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
+/// Links at the top of the disk, such as `/bin` to `usr/bin`. An empty root gets them again, so that
+/// programs keep the names they expect. One that leads to a closed place leads nowhere.
+fn root_links() -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    let mut links = Vec::new();
+    for entry in std::fs::read_dir("/").map_err(Error::Io)? {
+        let entry = entry.map_err(Error::Io)?;
+        let path = entry.path();
+        // The sandbox has folders of its own under these names.
+        let own = ["/dev", "/proc", "/run", "/tmp", "/var"].map(Path::new);
+        if !own.contains(&path.as_path()) && entry.file_type().map_err(Error::Io)?.is_symlink() {
+            links.push((std::fs::read_link(&path).map_err(Error::Io)?, path));
+        }
+    }
+    Ok(links)
+}
+
 fn mount_command(
     launch: &Launch,
     policy: &Policy,
@@ -312,25 +408,29 @@ fn mount_command(
         "--unshare-cgroup",
         "--cap-drop",
         "ALL",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/dev/shm",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--tmpfs",
-        "/run",
-        "--tmpfs",
-        "/var/tmp",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
+    // Bubblewrap starts from an empty root. A policy that closes the whole disk keeps it, so that
+    // only what is mounted by name exists. Any other policy starts from the disk itself.
+    let empty = policy.closed.iter().any(|path| path == Path::new("/"));
+    let links = if empty { root_links()? } else { vec![] };
+    if empty {
+        for (target, name) in &links {
+            let target = target.to_str().ok_or(Error::InvalidPath)?;
+            args.extend(["--symlink".into(), target.into(), text(name)?]);
+        }
+    } else {
+        args.extend(["--ro-bind", "/", "/"].map(str::to_owned));
+    }
+    args.extend(
+        [
+            "--dev", "/dev", "--tmpfs", "/dev/shm", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--tmpfs", "/run", "--tmpfs", "/var/tmp",
+        ]
+        .map(str::to_owned),
+    );
     let mut readonly = vec![
         PathBuf::from("/tmp"),
         "/run".into(),
@@ -340,21 +440,57 @@ fn mount_command(
     ];
     // Preserve symlinked DNS config under `/run` (e.g. systemd-resolved on Ubuntu/Fedora)
     // and NixOS's `/run/current-system` when present on the host.
-    rebind_resolv_conf(Path::new("/etc/resolv.conf"), &mut args)?;
+    if !empty {
+        rebind_resolv_conf(Path::new("/etc/resolv.conf"), &mut args)?;
+    }
     reopen_path(Path::new("/run/current-system"), &mut args)?;
-    for path in &policy.closed {
-        mask_path(path, &mut args, &mut readonly)?;
+    if empty {
+        readonly.push("/".into());
+    } else {
+        for path in &policy.closed {
+            mask_path(path, &mut args, &mut readonly)?;
+        }
     }
     let mut reopened: Vec<PathBuf> = Vec::with_capacity(policy.open.len() + 2);
+    let mut linked = Vec::new();
     for path in &policy.open {
-        reopen_path(path, &mut args)?;
+        let value = text(path)?;
+        let real = match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(error) if is_absent(&error) => continue,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        if real != *path {
+            if crate::uncovers_closed(&real, &policy.closed) {
+                continue;
+            }
+            // The empty root already has this link, so its target is what must be there.
+            if links.iter().any(|(_, name)| name == path) {
+                if !policy.open.iter().any(|open| real.starts_with(open)) {
+                    let value = text(&real)?;
+                    args.extend(["--ro-bind".into(), value.clone(), value]);
+                }
+                reopened.extend([path.clone(), real]);
+                continue;
+            }
+            linked.push(LinkedFolder {
+                name: path.clone(),
+                real,
+            });
+        }
+        args.extend(["--ro-bind".into(), value.clone(), value]);
         reopened.push(path.clone());
     }
     // Keep the target executable and the trusted helper readable if they live inside a closed
     // directory or a tmpfs-masked root (`/tmp`, `/run`, `/var/tmp` -- for example AppImages,
     // checkouts under `/tmp`, or NixOS binaries), without exposing sibling files in the parent
     // directory. Track every reopened path so `policy.hidden` still masks anything overlapping.
+    let shown = |path: &Path, reopened: &[PathBuf]| {
+        let holds = |root: &PathBuf| path.starts_with(root);
+        reopened.iter().any(holds) || policy.writable.iter().any(holds)
+    };
     if let Ok(program) = std::fs::canonicalize(&launch.program)
+        && !shown(&program, &reopened)
         && (policy
             .closed
             .iter()
@@ -365,33 +501,66 @@ fn mount_command(
         reopen_path(&target, &mut args)?;
         reopened.push(target);
     }
-    if policy
-        .closed
-        .iter()
-        .any(|closed| helper.starts_with(closed))
-        || under_tmpfs_root(&helper)
+    if !shown(&helper, &reopened)
+        && (policy
+            .closed
+            .iter()
+            .any(|closed| helper.starts_with(closed))
+            || under_tmpfs_root(&helper))
     {
         let target = appimage_mount_root(&helper).unwrap_or_else(|| helper.clone());
         reopen_path(&target, &mut args)?;
         reopened.push(target);
     }
-    for path in &policy.hidden {
-        crate::policy_path(path)?;
+    // A program named by a link in a closed folder needs the link as well as its target.
+    if !shown(&launch.program, &reopened)
+        && (policy
+            .closed
+            .iter()
+            .any(|closed| launch.program.starts_with(closed))
+            || under_tmpfs_root(&launch.program))
+        && let Ok(target) = std::fs::canonicalize(&launch.program)
+    {
+        args.extend(["--symlink".into(), text(&target)?, text(&launch.program)?]);
+    }
+    let already_closed = |path: &Path| {
         // A hidden path strictly inside a closed directory and disjoint from every reopened
         // (including program/helper) or writable path is already absent under the closed 0111
         // tmpfs. Skipping it avoids extra stat() calls and avoids leaking host path existence.
         let overlaps = |other: &PathBuf| path.starts_with(other) || other.starts_with(path);
-        let already_closed = policy.closed.iter().any(|closed| path.starts_with(closed))
+        policy.closed.iter().any(|closed| path.starts_with(closed))
             && !reopened.iter().any(overlaps)
-            && !policy.writable.iter().any(overlaps);
-        if already_closed {
+            && !policy.writable.iter().any(overlaps)
+    };
+    let mut masked: Vec<PathBuf> = Vec::new();
+    for path in &policy.hidden {
+        crate::policy_path(path)?;
+        let closed = already_closed(path);
+        // Only a linked folder can show a closed path under another name.
+        if closed && linked.is_empty() {
             continue;
         }
-        mask_path(path, &mut args, &mut readonly)?;
+        let places = match visible_places(path, &linked) {
+            // The workload runs as this user, so it cannot resolve the path either.
+            Err(_) if closed => continue,
+            places => places?,
+        };
+        for place in places {
+            if already_closed(&place) || masked.iter().any(|mask| place.starts_with(mask)) {
+                continue;
+            }
+            mask_path(&place, &mut args, &mut readonly)?;
+            masked.push(place);
+        }
     }
-    for path in &policy.writable {
+    // A mount point cannot be moved or removed. Outer folders come first, so that they do not cover
+    // the mounts inside them.
+    for path in policy.fixed_folders() {
         args.extend(["--bind".into(), text(path)?, text(path)?]);
     }
+    // A closed folder has no entry for the working folder, and Bubblewrap would refuse to start.
+    // This adds an empty one that cannot be listed, and leaves an existing folder as it is.
+    args.extend(["--perms".into(), "0111".into(), "--dir".into(), text(cwd)?]);
     if socket.is_some() || (!policy.network_open && policy.ports.is_empty()) {
         args.push("--unshare-net".into());
     }
@@ -445,6 +614,19 @@ pub(super) fn execute(
     if !Path::new(program).is_absolute() {
         return Err(Error::InvalidPath);
     }
+    restrict(policy)?;
+    Err(exec_workload(program, arguments))
+}
+
+/// Apply the policy's Landlock and seccomp restrictions to the calling thread and its descendants.
+fn restrict(policy: &Policy) -> Result<(), Error> {
+    if policy.local_services {
+        // Landlock has nothing to add where no other network exists, and older kernels lack it.
+        if !loopback::alone()? {
+            return Err(Error::NotEnforced);
+        }
+        return install_filter(Network::Private);
+    }
     if !policy.network_open {
         let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
@@ -468,11 +650,26 @@ pub(super) fn execute(
             return Err(Error::NotEnforced);
         }
     }
-    install_filter(policy.network_open)?;
-    Err(Error::Io(Command::new(program).args(arguments).exec()))
+    install_filter(if policy.network_open {
+        Network::Open
+    } else {
+        Network::Ports
+    })
 }
 
-fn install_filter(network_open: bool) -> Result<(), Error> {
+/// How far the system call filter limits networking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Network {
+    Open,
+    /// Outgoing TCP only. Landlock checks the ports.
+    Ports,
+    /// TCP inside a private network, where the workload may also serve.
+    Loopback,
+    /// Any traffic inside a private network, and Unix sockets.
+    Private,
+}
+
+fn install_filter(network: Network) -> Result<(), Error> {
     let seccomp_err = |err: seccompiler::BackendError| {
         Error::Io(std::io::Error::other(format!(
             "seccomp filter error: {err}"
@@ -482,31 +679,63 @@ fn install_filter(network_open: bool) -> Result<(), Error> {
         SeccompCondition::new(index, SeccompCmpArgLen::Dword, operation, value).map_err(seccomp_err)
     };
     let rule = |conditions| SeccompRule::new(conditions).map_err(seccomp_err);
-    let mut sockets = vec![rule(vec![
-        condition(0, SeccompCmpOp::Ne, libc::AF_INET as u64)?,
-        condition(0, SeccompCmpOp::Ne, libc::AF_INET6 as u64)?,
-    ])?];
-    if !network_open {
-        let mut types = Vec::new();
-        for flags in [
+    // Matches a socket type outside `kinds`, whichever creation flags accompany it.
+    let other_type = |kinds: &[i32]| {
+        let flags = [
             0,
             libc::SOCK_NONBLOCK,
             libc::SOCK_CLOEXEC,
             libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-        ] {
-            types.push(condition(
-                1,
-                SeccompCmpOp::Ne,
-                (libc::SOCK_STREAM | flags) as u64,
-            )?);
-        }
-        sockets.push(rule(types)?);
+        ];
+        let known = kinds.iter().flat_map(|kind| flags.map(|flag| kind | flag));
+        rule(
+            known
+                .map(|value| condition(1, SeccompCmpOp::Ne, value as u64))
+                .collect::<Result<_, _>>()?,
+        )
+    };
+    let mut families = vec![
+        condition(0, SeccompCmpOp::Ne, libc::AF_INET as u64)?,
+        condition(0, SeccompCmpOp::Ne, libc::AF_INET6 as u64)?,
+    ];
+    if network == Network::Private {
+        families.push(condition(0, SeccompCmpOp::Ne, libc::AF_UNIX as u64)?);
+    }
+    let mut sockets = vec![rule(families)?];
+    let limited = matches!(network, Network::Ports | Network::Loopback);
+    if limited {
+        sockets.push(other_type(&[libc::SOCK_STREAM])?);
         sockets.push(rule(vec![
             condition(2, SeccompCmpOp::Ne, 0)?,
             condition(2, SeccompCmpOp::Ne, libc::IPPROTO_TCP as u64)?,
         ])?);
     }
+    // A datagram pair can be aimed at any Unix socket on the host, which `socket` refuses to
+    // reach. Stream and sequenced pairs stay connected to each other.
+    let pairs = vec![other_type(&[libc::SOCK_STREAM, libc::SOCK_SEQPACKET])?];
     let mut rules = std::collections::BTreeMap::from([(libc::SYS_socket, sockets)]);
+    if network != Network::Private {
+        rules.insert(libc::SYS_socketpair, pairs);
+    }
+    if limited {
+        // TCP Fast Open connects while sending, without the connect(2) check Landlock relies on.
+        for (syscall, flags) in [
+            (libc::SYS_sendto, 3),
+            (libc::SYS_sendmsg, 2),
+            (libc::SYS_sendmmsg, 3),
+        ] {
+            let fast_open = libc::MSG_FASTOPEN as u64;
+            let operation = SeccompCmpOp::MaskedEq(fast_open);
+            rules.insert(
+                syscall,
+                vec![rule(vec![condition(flags, operation, fast_open)?])?],
+            );
+        }
+    }
+    if network == Network::Ports {
+        // Listening on an unbound socket picks a port without the bind(2) check.
+        rules.insert(libc::SYS_listen, vec![]);
+    }
     rules.insert(
         libc::SYS_clone,
         vec![rule(vec![condition(
@@ -891,6 +1120,37 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_disk_starts_from_an_empty_root() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().canonicalize().unwrap();
+        let policy = Policy::isolated(&work, &work, None, None, &[]).unwrap();
+        let launch = Launch {
+            program: "/bin/sh".into(),
+            cwd: work.clone(),
+            args: vec![],
+            env: vec![],
+        };
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+        let has = |needle: &[&str]| mounts.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(&["--ro-bind", "/", "/"]), "{mounts:?}");
+        assert!(!has(&["--tmpfs", "/"]), "{mounts:?}");
+        assert!(has(&["--ro-bind", "/usr", "/usr"]));
+        assert!(has(&["--remount-ro", "/"]));
+        // A link such as `/bin` stays one, and is not mounted over.
+        for (target, name) in root_links().unwrap() {
+            let name = name.to_str().unwrap();
+            assert!(has(&["--symlink", target.to_str().unwrap(), name]));
+            assert!(!has(&["--ro-bind", name, name]), "{name}");
+        }
+
+        // Any other policy still starts from the disk.
+        let (_root, launch, policy) = fixture();
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
+    }
+
+    #[test]
     fn program_directly_in_closed_root_does_not_rebind_root() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap();
@@ -1144,6 +1404,297 @@ mod tests {
                 .windows(3)
                 .any(|w| w == ["--ro-bind", "/tmp", "/tmp"])
         );
+    }
+
+    /// Run `probe` on its own thread, since restrictions apply to a thread and cannot be lifted.
+    fn restricted(policy: &Policy, probe: impl FnOnce() + Send) {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                restrict(policy).expect("needs Linux 6.7 with Landlock TCP rules");
+                probe();
+            });
+            worker.join().unwrap();
+        });
+    }
+
+    fn stream() -> socket2::Socket {
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap()
+    }
+
+    #[test]
+    fn fast_open_cannot_reach_a_port_that_was_not_granted() {
+        use std::{io::Read, net::TcpListener};
+        let (_root, _launch, mut policy) = fixture();
+        let granted = TcpListener::bind("127.0.0.1:0").unwrap();
+        let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = denied.local_addr().unwrap().into();
+        policy.ports = vec![granted.local_addr().unwrap().port()];
+        restricted(&policy, || {
+            let error = stream().connect(&to).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+            // These connect without the connect(2) check that Landlock relies on.
+            for flags in [libc::MSG_FASTOPEN, libc::MSG_FASTOPEN | libc::MSG_NOSIGNAL] {
+                let error = stream().send_to_with_flags(b"x", &to, flags).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM), "sendto");
+                let data = [std::io::IoSlice::new(b"x")];
+                let message = socket2::MsgHdr::new().with_addr(&to).with_buffers(&data);
+                let error = stream().sendmsg(&message, flags).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM), "sendmsg");
+            }
+            // Ordinary sends on a granted connection still work.
+            let client = stream();
+            client
+                .connect(&granted.local_addr().unwrap().into())
+                .unwrap();
+            assert_eq!(
+                client.send_with_flags(b"ok", libc::MSG_NOSIGNAL).unwrap(),
+                2
+            );
+            let data = [std::io::IoSlice::new(b"ay")];
+            let message = socket2::MsgHdr::new().with_buffers(&data);
+            assert_eq!(client.sendmsg(&message, 0).unwrap(), 2);
+        });
+        let mut received = String::new();
+        let (mut peer, _) = granted.accept().unwrap();
+        peer.read_to_string(&mut received).unwrap();
+        assert_eq!(received, "okay");
+        denied.set_nonblocking(true).unwrap();
+        assert_eq!(
+            denied.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing reached the denied listener"
+        );
+    }
+
+    #[test]
+    fn listening_without_a_bind_is_refused_unless_the_network_is_open() {
+        let (_root, _launch, mut policy) = fixture();
+        for ports in [vec![], vec![443]] {
+            policy.ports = ports;
+            restricted(&policy, || {
+                let error = stream().listen(1).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+            });
+        }
+        policy.ports.clear();
+        policy.network_open = true;
+        restricted(&policy, || stream().listen(1).unwrap());
+        // A loopback worker has its own network and may serve on an ephemeral port.
+        std::thread::spawn(|| {
+            install_filter(Network::Loopback).unwrap();
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_socket_pair_cannot_be_aimed_at_a_host_socket() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let (root, _launch, mut policy) = fixture();
+        let path = root.path().join("host.sock");
+        let host = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        host.set_nonblocking(true).unwrap();
+        let address = SockAddr::unix(&path).unwrap();
+        for (ports, network_open) in [(vec![], false), (vec![443], false), (vec![], true)] {
+            (policy.ports, policy.network_open) = (ports, network_open);
+            restricted(&policy, || {
+                // Linux treats a raw Unix socket as a datagram socket.
+                for kind in [Type::DGRAM, Type::from(libc::SOCK_RAW)] {
+                    // The constructor adds SOCK_CLOEXEC, as most runtimes do.
+                    let error = Socket::pair(Domain::UNIX, kind, None).unwrap_err();
+                    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+                    let error = Socket::pair_raw(Domain::UNIX, kind, None).unwrap_err();
+                    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+                }
+                // Connected pairs keep working for child processes and cannot be redirected.
+                for kind in [Type::STREAM, Type::SEQPACKET] {
+                    for kind in [kind, kind.nonblocking()] {
+                        let (one, two) = Socket::pair(Domain::UNIX, kind, None).unwrap();
+                        assert!(one.connect(&address).is_err());
+                        let _ = one.send_to(b"x", &address);
+                        assert_eq!(two.send(b"ok").unwrap(), 2);
+                    }
+                }
+            });
+        }
+        assert_eq!(
+            host.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing reached the host socket"
+        );
+    }
+
+    #[test]
+    fn loader_variables_never_reach_programs_outside_the_sandbox() {
+        let (_root, mut launch, policy) = fixture();
+        let entry = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        launch.env = vec![
+            entry("LD_PRELOAD", "/work/evil.so"),
+            entry("LD_LIBRARY_PATH", "/work/lib"),
+            entry("LD_AUDIT", "/work/audit.so"),
+            entry("GCONV_PATH", "/work/gconv"),
+            entry("GLIBC_TUNABLES", "glibc.malloc.check=1"),
+            entry("KEEP", "yes"),
+            entry("OLD_PATH", "unrelated"),
+            // The host's own names under the prefix are not Runward's to change.
+            entry("RUNWARD_ENV_", "bare"),
+            entry("RUNWARD_ENV_TMPDIR", "unrelated"),
+        ];
+        let outside = sandbox_environment(&launch, &policy).unwrap();
+        for (name, value) in &launch.env {
+            let direct = outside.contains(&entry(name, value));
+            assert_eq!(direct, !steers_loader(name), "{name}");
+        }
+        // The workload still gets every variable under its own name.
+        let mut command = Command::new("/usr/bin/env");
+        restore_environment(
+            &mut command,
+            outside.iter().map(|(k, v)| (k.into(), v.into())),
+        );
+        let restored: Vec<_> = command.get_envs().collect();
+        for (name, value) in &launch.env[..5] {
+            let value = Some(OsStr::new(value));
+            assert!(restored.contains(&(OsStr::new(name), value)), "{name}");
+        }
+        assert_eq!(restored.iter().filter(|(_, v)| v.is_none()).count(), 5);
+        assert_eq!(restored.len(), 10, "nothing else is changed");
+    }
+
+    #[test]
+    fn a_file_where_a_policy_expects_a_folder_counts_as_absent() {
+        let (root, launch, mut policy) = fixture();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"fixture").unwrap();
+        let below = file.join("below");
+        policy.closed = vec![below.clone()];
+        policy.open = vec![below.clone()];
+        policy.hidden = vec![below.clone()];
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        let mounts = args.split(|arg| arg == "--").next().unwrap();
+        assert!(!mounts.contains(&text(&below).unwrap()));
+    }
+
+    #[test]
+    fn a_hidden_link_is_masked_where_its_target_is_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (home, outside) = (root.join("home"), root.join("outside"));
+        let cargo = home.join(".cargo");
+        for path in [&home, &outside, &cargo, &home.join("dotfiles")] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let link = cargo.join("config.toml");
+        let policy = |hidden: &Path| Policy {
+            writable: vec![root.join("work")],
+            temporary: root.join("work/tmp"),
+            closed: vec![home.clone()],
+            open: vec![cargo.clone()],
+            local_services: false,
+            hidden: vec![hidden.to_owned()],
+            ports: vec![],
+            model_hosts: None,
+            network_open: false,
+        };
+        let launch = Launch {
+            program: "/bin/true".into(),
+            cwd: root.clone(),
+            args: vec![],
+            env: vec![],
+        };
+        let masks = |target: &Path, hidden: &Path| {
+            std::fs::write(target, b"secret").unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let args = bubblewrap_args(&launch, &policy(hidden)).unwrap();
+            args.windows(3)
+                .filter(|w| w[..2] == ["--ro-bind", "/dev/null"])
+                .map(|w| PathBuf::from(&w[2]))
+                .collect::<Vec<_>>()
+        };
+        // Bubblewrap cannot mount on a link whose target is absent inside the sandbox.
+        let closed = home.join("dotfiles/config.toml");
+        assert_eq!(masks(&closed, &link), Vec::<PathBuf>::new());
+        let visible = outside.join("config.toml");
+        assert_eq!(masks(&visible, &link), [visible]);
+        let sibling = cargo.join("real.toml");
+        assert_eq!(masks(&sibling, &link), [sibling]);
+        // A link to a device holds no secret, and masking the device would break the run.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        let args = bubblewrap_args(&launch, &policy(&link)).unwrap();
+        assert!(!args.iter().any(|arg| arg == "/dev/zero"));
+    }
+
+    #[test]
+    fn a_hidden_place_is_masked_under_every_linked_folder_that_shows_it() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let (shared, work) = (home.join("dotfiles/shared"), home.join("work"));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(shared.join("netrc"), b"secret").unwrap();
+        let link = |to: &Path, name: &str| {
+            let from = home.join(name);
+            std::os::unix::fs::symlink(to, &from).unwrap();
+            from
+        };
+        let volta = link(&shared, ".volta");
+        link(&shared.join("netrc"), ".netrc");
+        // The whole reopened folder lies inside a hidden place.
+        std::fs::create_dir_all(home.join(".ssh/tools")).unwrap();
+        let bun = link(&home.join(".ssh/tools"), ".bun");
+        let mode = crate::Containment::Contained;
+        let state = home.join("state");
+        let policy = Policy::for_run(mode, &work, &work, &state, Some(&home), vec![]).unwrap();
+        let launch = Launch {
+            program: "/bin/true".into(),
+            cwd: work,
+            args: vec![],
+            env: vec![],
+        };
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        let count = |needle: &[&str]| args.windows(needle.len()).filter(|w| *w == needle).count();
+        let netrc = text(&volta.join("netrc")).unwrap();
+        assert_eq!(count(&["--ro-bind", "/dev/null", &netrc]), 1, "{args:?}");
+        assert_eq!(count(&["--tmpfs", &text(&bun).unwrap()]), 1, "{args:?}");
+        let closed = text(&shared.join("netrc")).unwrap();
+        assert!(!args.contains(&closed), "the real name stays closed");
+    }
+
+    #[test]
+    fn a_program_link_in_a_closed_folder_is_recreated() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let (bin, work) = (home.join("bin"), home.join("work"));
+        for path in [&bin, &work] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let link = bin.join("tool");
+        std::os::unix::fs::symlink("/bin/true", &link).unwrap();
+        let target = link.canonicalize().unwrap();
+        let mode = crate::Containment::Contained;
+        let state = home.join("state");
+        let policy = Policy::for_run(mode, &work, &work, &state, Some(&home), vec![]).unwrap();
+        let mut launch = Launch {
+            program: link.clone(),
+            cwd: work.clone(),
+            args: vec![],
+            env: vec![],
+        };
+        let expected = [
+            "--symlink",
+            target.to_str().unwrap(),
+            link.to_str().unwrap(),
+        ];
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        assert!(args.windows(3).any(|w| w == expected), "{args:?}");
+        assert!(!args.contains(&text(&bin).unwrap()), "siblings stay closed");
+        // A link that the sandbox already shows must not be created twice.
+        launch.program = work.join("tool");
+        std::os::unix::fs::symlink("/bin/true", &launch.program).unwrap();
+        let args = bubblewrap_args(&launch, &policy).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--symlink"));
     }
 
     #[test]

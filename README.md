@@ -51,7 +51,7 @@ host, and the local proxy has no client authentication. Review the
 
 End-to-end launch overhead is the main cost most users notice:
 
-- **macOS (`aarch64`, Rust 1.100, release build)**: policy construction took **82-83 µs** median and Seatbelt profile generation took **38-39 µs** median in two earlier runs (83 hidden paths). Earlier minimal `sandbox-exec` verification took **~20.3 ms** median end to end (`sandbox-exec` adds ~12-13 ms per launch over an unsandboxed process), and the expanded two-mode native verification suite (which includes 1,400 ms of async escape/terminal waits) takes **~1.99 s** median.
+- **macOS (`aarch64`, Rust 1.100, release build)**: policy construction took **82-83 µs** median and Seatbelt profile generation took **38-39 µs** median in two earlier runs (83 hidden paths). Following links in the hidden list has since added [about 70 µs](PERFORMANCE.md#following-links-in-the-hidden-list) to policy construction, and following them again at launch adds [about 120 µs](PERFORMANCE.md#links-at-launch-and-the-apple-tool-cache). Earlier minimal `sandbox-exec` verification took **~20.3 ms** median end to end (`sandbox-exec` adds ~12-13 ms per launch over an unsandboxed process), and the expanded two-mode native verification suite (which includes 1,400 ms of async escape/terminal waits) takes **~1.99 s** median.
 - **Linux (`x86-64`)**: With home closure enabled, warm single-worker p95 through exit was 17.8–22.7 ms for `spawn_contained` and 20.6–32.8 ms for `contain` across [three runs each](PERFORMANCE.md#linux-with-home-closure).
 - **Windows (`x86-64`, experimental, one local machine)**: offline MXC parent-and-child verification took **242 ms** median; policy build took 206 µs median.
 
@@ -143,6 +143,29 @@ the host owns. Supply the real home path for credential exclusions. Set the
 launch's working directory to the copy and provide only the environment the
 workload needs. Call `prepare` after approval and verify the policy with
 disposable files before starting real work. Only start the returned command.
+
+## Run a check on unread code
+
+`Policy::for_run` suits an agent that needs a developer's tools. `Policy::isolated` suits one check on code that nobody has read. It closes the whole disk except the operating system's programs, the work and scratch folders, and the paths you name. It has no network.
+
+```rust
+let policy = Policy::isolated(&work, &scratch, None, home.as_deref(), &[toolchain])?;
+runward::prove(&policy, helper)?; // tries to break out, and fails if that works
+```
+
+Set `local_services` when the check starts a server and talks to it. On Linux it gets a loopback network of its own. On macOS that network is shared with the computer, so the check can also reach your local servers. Windows refuses the setting.
+
+The `runward` command does the same for programs in other languages:
+
+```sh
+cargo install --locked --path .
+runward check --scratch /private/folder
+runward --scratch /private/folder --read "$PWD" -- node check.mjs
+```
+
+As in a shell, a program named with a slash, such as `./check.sh`, is found from the current folder, and any other in `PATH`. The scratch and work folders cannot be the home folder, contain credentials, or be inside a credential folder such as `~/.ssh`.
+
+The program's exit code is returned. Runward returns 125 itself when the sandbox could not be used or the program was not found. A program can return 125 too, so do not take that code as proof that nothing ran, for example to decide on a retry. A program ended by a signal ends the command by that signal on macOS, and gives 128 plus the signal's number on Linux. If the system's own sandbox tool fails after it has taken over, its code is returned instead: 1 from Bubblewrap, 65 or 71 from `sandbox-exec`. On macOS and Linux the program takes the command's place, so ending the command ends the program. On Windows this has not been tested.
 
 ## Fuzzing
 

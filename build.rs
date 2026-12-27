@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/probe.rs");
     println!("cargo:rerun-if-changed=src/mxc_launcher.rs");
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;

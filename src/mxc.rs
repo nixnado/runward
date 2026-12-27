@@ -13,6 +13,8 @@ use std::{
     thread,
 };
 
+pub(super) const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runward-launch.exe"));
+
 pub(super) fn available() -> bool {
     static AVAILABLE: AtomicBool = AtomicBool::new(false);
     if AVAILABLE.load(Ordering::Relaxed) {
@@ -29,10 +31,11 @@ pub(super) fn available() -> bool {
 pub(super) fn validate(policy: &Policy) -> Result<(), Error> {
     policy.validate_temporary()?;
     path(&policy.temporary)?;
-    if !policy.closed.is_empty() || !policy.open.is_empty() {
+    // Every read outside a grant is refused already, so there is nothing to close.
+    if !policy.closed.is_empty() || policy.local_services {
         return Err(Error::Unavailable);
     }
-    for directory in &policy.writable {
+    for directory in policy.writable.iter().chain(&policy.open) {
         path(directory)?;
     }
     for hidden in &policy.hidden {
@@ -156,6 +159,22 @@ fn quote(value: &str) -> String {
     out
 }
 
+// A junction may put a credential inside a writable grant under another name.
+fn deny_existing(fs: &mut FilesystemPolicy, hidden: &Path) -> Result<(), Error> {
+    let real = match std::fs::canonicalize(hidden) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let original = path(hidden)?;
+    let target = path(&real)?;
+    fs.denied_paths.push(original.into());
+    if target != original {
+        fs.denied_paths.push(target.into());
+    }
+    Ok(())
+}
+
 fn request(
     policy: &Policy,
     program: &OsStr,
@@ -179,11 +198,14 @@ fn request(
         fs.readwrite_paths.push(path(directory)?.into());
     }
     for hidden in &policy.hidden {
-        if hidden.try_exists().map_err(Error::Io)? {
-            fs.denied_paths.push(path(hidden)?.into());
-        }
+        deny_existing(&mut fs, hidden)?;
     }
     fs.readonly_paths.push(path(&exe)?.into());
+    for open in &policy.open {
+        if open.try_exists().map_err(Error::Io)? {
+            fs.readonly_paths.push(path(open)?.into());
+        }
+    }
     let env = std::env::vars_os()
         .map(|(k, v)| {
             Ok((
@@ -213,11 +235,7 @@ pub(super) fn execute(policy: &Policy, program: &OsStr, args: Vec<OsString>) -> 
         .suffix(".exe")
         .tempfile_in(&policy.temporary)
         .map_err(Error::Io)?;
-    file.write_all(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/runward-launch.exe"
-    )))
-    .map_err(Error::Io)?;
+    file.write_all(LAUNCHER).map_err(Error::Io)?;
     let launcher = file.into_temp_path();
     let mut req = request(policy, program, args, &launcher)?;
     let (net, _proxy) = network(policy)?;
@@ -259,6 +277,36 @@ pub(super) fn execute(policy: &Policy, program: &OsStr, args: Vec<OsString>) -> 
 mod tests {
     use super::*;
     #[test]
+    fn deny_paths_cover_junction_targets_and_skip_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .current_dir(dir.path())
+                .args(["/d", "/c", "mklink", "/J", "cargo", "work"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alias = root.join("cargo").join("credentials.toml");
+        let real = work.join("credentials.toml");
+        let mut fs = FilesystemPolicy::default();
+        deny_existing(&mut fs, &alias).unwrap();
+        assert!(fs.denied_paths.is_empty());
+        std::fs::write(&real, b"fixture").unwrap();
+        deny_existing(&mut fs, &alias).unwrap();
+        assert_eq!(
+            fs.denied_paths,
+            [path(&alias).unwrap(), path(&real).unwrap()]
+        );
+        fs.denied_paths.clear();
+        deny_existing(&mut fs, &real).unwrap();
+        assert_eq!(fs.denied_paths.len(), 1);
+    }
+
+    #[test]
     fn quotes_empty_spaces_quotes_and_trailing_slashes() {
         assert_eq!(quote(""), "\"\"");
         assert_eq!(quote("a b"), "\"a b\"");
@@ -290,6 +338,45 @@ mod tests {
         p.network_open = false;
         p.model_hosts = None;
         assert!(matches!(validate(&p), Err(Error::Unavailable)));
+    }
+
+    #[test]
+    fn opened_places_are_read_only_grants_and_nothing_can_be_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("library");
+        std::fs::create_dir(&library).unwrap();
+        let mut policy = Policy::isolated(
+            root.path(),
+            root.path(),
+            None,
+            None,
+            std::slice::from_ref(&library),
+        )
+        .unwrap();
+        policy.open.push(root.path().join("absent"));
+        let program = std::env::current_exe().unwrap();
+        let request = request(&policy, program.as_os_str(), vec![], &program).unwrap();
+        let files = request.filesystem.unwrap();
+        let real = library.canonicalize().unwrap();
+        let named = |list: &[String], path: &Path| {
+            let name = super::path(path).unwrap();
+            list.iter().any(|one| Path::new(one) == Path::new(name))
+        };
+        assert!(named(&files.readonly_paths, &real));
+        assert!(!named(&files.readwrite_paths, &real));
+        assert_eq!(files.readonly_paths.len(), 2, "the program and the library");
+        for unsupported in [
+            Policy {
+                closed: vec![r"C:\Users".into()],
+                ..policy.clone()
+            },
+            Policy {
+                local_services: true,
+                ..policy
+            },
+        ] {
+            assert!(matches!(validate(&unsupported), Err(Error::Unavailable)));
+        }
     }
 
     #[test]

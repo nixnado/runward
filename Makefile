@@ -42,6 +42,7 @@ security:
 native:
 	$(CARGO) build --locked --example worker
 	$(CARGO) run --locked --example native
+	RUNWARD_REQUIRE_NATIVE=1 $(CARGO) test --locked --test isolated
 
 docs:
 	$(CARGO) doc --locked --no-deps --all-features

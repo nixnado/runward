@@ -1,5 +1,8 @@
 use super::{Error, Policy, policy_path as validate_path};
-use std::{fmt::Write, path::PathBuf};
+use std::{
+    fmt::Write,
+    path::{Path, PathBuf},
+};
 
 /// The only Mach services a contained process may look up. Every other service is refused.
 ///
@@ -45,14 +48,27 @@ fn path_starts_with(path: &str, prefix: &str) -> bool {
 }
 
 fn push_paths(out: &mut String, rule: &str, list: &[PathBuf]) -> Result<(), Error> {
-    if list.is_empty() {
+    push_filters(out, rule, "subpath", list)
+}
+
+/// Write one rule that applies to each path: `subpath` covers what is inside, `literal` does not.
+fn push_filters(
+    out: &mut String,
+    rule: &str,
+    filter: &str,
+    list: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<(), Error> {
+    let mut list = list.into_iter().peekable();
+    if list.peek().is_none() {
         return Ok(());
     }
     out.push('(');
     out.push_str(rule);
     for path in list {
-        let quoted = validate_path(path)?;
-        out.push_str(" (subpath \"");
+        let quoted = validate_path(path.as_ref())?;
+        out.push_str(" (");
+        out.push_str(filter);
+        out.push_str(" \"");
         out.push_str(quoted);
         out.push_str("\")");
     }
@@ -124,6 +140,12 @@ const BASE: &str = "\
 const TERMINALS: &str = "(deny file-read-data (regex #\"^/dev/ttys[0-9]+$\") \
 (regex #\"^/dev/tty[a-z0-9]+$\") (regex #\"^/dev/pty[a-z0-9]+$\") (literal \"/dev/ptmx\"))\n";
 
+/// Where Apple's shims for `git`, `python3`, `cc` and others cache the tool paths they look up. The
+/// per-user temporary folders are closed, and without this file each call repeats a search that
+/// takes seconds. It holds developer tool and SDK paths, and stays read-only.
+const TOOL_CACHE: &str =
+    "(allow file-read* (regex #\"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db$\"))\n";
+
 /// The Seatbelt profile. Everything is refused unless allowed, and later rules win, so the hidden
 /// places are denied after the reads they cover and the run's own folders are allowed again after
 /// them, since the copy lives inside the host's state.
@@ -133,6 +155,12 @@ pub fn profile(policy: &Policy) -> Result<String, Error> {
     let mut text = String::with_capacity(4096);
     text.push_str(BASE);
     push_paths(&mut text, "allow file-write*", &policy.writable)?;
+    push_filters(
+        &mut text,
+        "deny file-write-unlink",
+        "literal",
+        policy.fixed_folders(),
+    )?;
     push_paths(&mut text, "deny file-read*", &policy.closed)?;
     let closed: Vec<&str> = policy
         .closed
@@ -140,7 +168,14 @@ pub fn profile(policy: &Policy) -> Result<String, Error> {
         .map(|p| validate_path(p))
         .collect::<Result<_, _>>()?;
     push_passage(&mut text, &policy.open, &closed)?;
+    if closed.contains(&"/") {
+        // The loader aborts every program that cannot read the root folder's own entry, and
+        // programs resolve paths through links such as `/var`. Whether a file exists, and its
+        // size and dates, can therefore be asked for; no other folder can be listed or file read.
+        text.push_str("(allow file-read* (literal \"/\"))\n(allow file-read-metadata)\n");
+    }
     push_paths(&mut text, "allow file-read*", &policy.open)?;
+    text.push_str(TOOL_CACHE);
     push_paths(&mut text, "deny file-read*", &policy.hidden)?;
     // The run's own folders live inside the host's state, itself usually in the home folder. Cargo
     // and rustup resolve their working folder, which looks up each folder above it, so those
@@ -168,7 +203,7 @@ pub fn profile(policy: &Policy) -> Result<String, Error> {
     let allow_dns = policy.network_open || !policy.ports.is_empty();
     if policy.network_open {
         text.push_str("(allow network*)\n");
-    } else if !policy.ports.is_empty() {
+    } else if policy.local_services || !policy.ports.is_empty() {
         text.push_str("(allow network* (remote ip \"localhost:*\"))\n");
         text.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
         text.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
@@ -188,6 +223,12 @@ pub fn profile(policy: &Policy) -> Result<String, Error> {
         text.push_str("(allow network-outbound (remote unix-socket (subpath \"");
         text.push_str(quoted);
         text.push_str("\")))\n");
+        if policy.local_services {
+            let _ = writeln!(
+                text,
+                "(allow network-bind network-inbound (local unix-socket (subpath \"{quoted}\")))"
+            );
+        }
     }
     Ok(text)
 }
@@ -208,6 +249,7 @@ pub(crate) mod tests {
             temporary: "/private/tmp/run/scratch/tmp".into(),
             closed: vec!["/Users/me".into()],
             open: vec!["/Users/me/.cargo".into()],
+            local_services: false,
         }
     }
 
@@ -291,6 +333,78 @@ pub(crate) mod tests {
             ] {
                 assert!(!text.contains(refused), "{refused}: {text}");
             }
+        }
+    }
+
+    #[test]
+    fn a_closed_disk_is_opened_only_by_name_and_keeps_credentials_hidden() {
+        let closed = Policy {
+            closed: vec!["/".into()],
+            open: vec!["/usr".into(), "/Users/me/.cargo".into()],
+            ports: vec![],
+            ..policy()
+        };
+        let text = profile(&closed).unwrap();
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {text}"))
+        };
+        let order = [
+            "(deny file-read* (subpath \"/\"))",
+            "(allow file-read-metadata)",
+            "(allow file-read* (subpath \"/usr\")",
+            "(deny file-read* (subpath \"/Users/me/.ssh\")",
+            "(allow file-read* (subpath \"/private/tmp/run/work\")",
+        ];
+        assert!(order.is_sorted_by_key(|rule| at(rule)), "{text}");
+        // Metadata is open everywhere only where the whole disk is closed.
+        assert!(
+            !profile(&policy())
+                .unwrap()
+                .contains("(allow file-read-metadata)\n")
+        );
+    }
+
+    #[test]
+    fn writable_folders_cannot_be_moved_but_their_contents_can() {
+        let nested = Policy {
+            writable: vec!["/r/a/b/work".into(), "/r/a".into(), "/other".into()],
+            temporary: "/r/a/tmp".into(),
+            ..policy()
+        };
+        let text = profile(&nested).unwrap();
+        let rule = "(deny file-write-unlink (literal \"/other\") (literal \"/r/a\") \
+                    (literal \"/r/a/b\") (literal \"/r/a/b/work\"))\n";
+        let at = text.find(rule).unwrap_or_else(|| panic!("{text}"));
+        assert!(text.find("(allow file-write* (subpath").unwrap() < at);
+        assert!(!text[at..].contains("(allow file-write*"), "{text}");
+    }
+
+    #[test]
+    fn local_services_open_the_loopback_and_no_port() {
+        let offline = Policy {
+            ports: vec![],
+            ..policy()
+        };
+        let local = Policy {
+            local_services: true,
+            ..offline.clone()
+        };
+        let text = profile(&local).unwrap();
+        assert!(text.contains("(allow network* (remote ip \"localhost:*\"))"));
+        assert!(!text.contains("remote tcp") && !text.contains("mDNSResponder"));
+        assert!(!profile(&offline).unwrap().contains("localhost"));
+        for conflicting in [
+            Policy {
+                ports: vec![443],
+                ..local.clone()
+            },
+            Policy {
+                network_open: true,
+                ..local
+            },
+        ] {
+            assert!(matches!(profile(&conflicting), Err(Error::InvalidNetwork)));
         }
     }
 
@@ -411,6 +525,34 @@ pub(crate) mod tests {
         assert!(text.contains(
             "(allow network-outbound (remote unix-socket (subpath \"/private/tmp/run/work\")))"
         ));
+    }
+
+    #[test]
+    fn the_tool_lookup_cache_is_readable_unless_the_host_hides_it() {
+        let folders = std::path::PathBuf::from("/private/var/folders");
+        let text = profile(&Policy {
+            closed: vec!["/Users/me".into(), folders.clone()],
+            hidden: vec![folders],
+            ..policy()
+        })
+        .unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let cache: Vec<usize> = (0..lines.len())
+            .filter(|&at| lines[at].contains("xcrun_db"))
+            .collect();
+        let [cache] = cache[..] else {
+            panic!("one rule for the cache: {text}");
+        };
+        assert!(lines[cache].starts_with("(allow file-read* (regex #\"^/private/var/folders/"));
+        assert!(lines[cache].ends_with("/T/xcrun_db$\"))"), "only that file");
+        let denials: Vec<usize> = (0..lines.len())
+            .filter(|&at| {
+                lines[at].starts_with("(deny file-read*")
+                    && lines[at].contains("(subpath \"/private/var/folders\")")
+            })
+            .collect();
+        assert_eq!(denials.len(), 2);
+        assert!(denials[0] < cache && cache < denials[1], "{text}");
     }
 
     #[test]
