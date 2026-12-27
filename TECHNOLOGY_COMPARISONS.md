@@ -1,6 +1,6 @@
 # Technology comparisons
 
-Runward is a small, pre-1.0 (`0.1.0` beta) Rust library for preparing OS-sandboxed child processes on macOS, Linux, and Windows. This document compares Runward against popular, active projects in the same space so you can choose the right tool for your threat model and architecture.
+Runward is a small, pre-1.0 (`0.1.1` beta) Rust library for preparing OS-sandboxed child processes on macOS, Linux, and Windows. This document compares Runward against popular, active projects in the same space so you can choose the right tool for your threat model and architecture.
 
 Comparisons are based on publicly documented behavior as of December 2026. Other projects evolve quickly; check each project's repository for current capabilities:
 - Anthropic Sandbox Runtime: <https://github.com/anthropic-experimental/sandbox-runtime>
@@ -91,4 +91,4 @@ Comparisons are based on publicly documented behavior as of December 2026. Other
 - **No built-in domain proxy on macOS/Linux:** Restricted mode on macOS and Linux filters by TCP port (for example, allowing port 443 allows any HTTPS host), whereas `srt` and `nono` provide built-in domain-level egress proxies. On Linux, Runward provides `contain_loopback` so the host can attach its own proxy over a Unix socket, but the host must run that proxy itself.
 - **Experimental Windows backend:** Native Windows support is not yet verified in CI, requires a Windows build compatible with MXC ProcessContainer PSEC denied paths, and emits Microsoft SDK diagnostic events (documented in [SECURITY.md](SECURITY.md)).
 - **No credential brokering, snapshots, or resource quotas:** The host application must supply timeouts, output limits, workspace copying/cleanup, and secret isolation.
-- **Pre-1.0 maturity:** Runward is `0.1.0` beta with a small user base compared to mature container/microVM platforms and widely deployed agent runtimes.
+- **Pre-1.0 maturity:** Runward is `0.1.1` beta with a small user base compared to mature container/microVM platforms and widely deployed agent runtimes.

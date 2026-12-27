@@ -180,6 +180,29 @@ children about every five seconds. Excluding startup and shutdown left
 No sustained growth was evident. Summed RSS counts shared pages more than
 once. Snapshots can miss short-lived processes and peaks between samples.
 
+### 15-minute Linux endurance check
+
+On 2026-12-27, revision `7fde459` passed on Ubuntu 26.04.1 x86-64 with
+Bubblewrap 0.11.1. Using the private release binaries above, run
+`timeout 1020s "$soak_dir/native" --soak=900`. Four long-lived parent-child
+pairs and 44,232 short pairs completed in 900.585 seconds.
+
+A Python psutil monitor sampled every five seconds. The 179 samples before
+shutdown gave these ranges and medians for the first and last three minutes.
+
+| Metric | Range | First median | Last median |
+| --- | ---: | ---: | ---: |
+| Harness RSS (KiB) | 3,804–3,972 | 3,896 | 3,956 |
+| Harness open descriptors | 13–19 | 19 | 19 |
+| Descendant RSS sum (KiB) | 33,676–49,400 | 41,044 | 37,484 |
+| Descendant open descriptors | 60–106 | 77 | 69 |
+
+Harness RSS stayed within 3,940–3,972 KiB over the final five minutes.
+No zombies were observed. No sampled descendants or new test processes
+remained at exit or ten seconds later. In 14 samples the monitor lacked
+access to some descendants, so their totals are partial. Summed RSS can
+count shared pages repeatedly. This run showed no clear leak.
+
 ### 30-minute Windows endurance check
 
 Run `.\scripts\verify-windows.ps1 -LifecycleSeconds 1800 -ExternalHttps`

@@ -5,9 +5,9 @@ Give Runward a private workspace, scratch directory and policy. It returns a
 launch description that your application can supervise using its own process
 management, cancellation and approval logic.
 
-**Status** • Beta (0.1.0, pre-1.0) • Rust 1.98+ • [Apache-2.0](LICENSE)
+**Status** • Beta (0.1.1, pre-1.0) • Rust 1.98+ • [Apache-2.0](LICENSE)
 
-[Architecture](docs/architecture.md) · [Use cases](USECASES.md) · [Comparisons](TECHNOLOGY_COMPARISONS.md) · [Security model](SECURITY.md) · [Benchmarks](PERFORMANCE.md) · [Build and test](CONTRIBUTING.md)
+[Changelog](CHANGELOG.md) · [Architecture](docs/architecture.md) · [Use cases](USECASES.md) · [Comparisons](TECHNOLOGY_COMPARISONS.md) · [Security model](SECURITY.md) · [Benchmarks](PERFORMANCE.md) · [Build and test](CONTRIBUTING.md)
 
 ## Platforms
 
@@ -57,7 +57,11 @@ End-to-end launch overhead is the main cost most users notice:
 
 See [PERFORMANCE.md](PERFORMANCE.md) for raw timings, measurement limits, and reproduction steps.
 
-## 30-minute concurrent soak tests
+## Concurrent soak tests
+
+The [15-minute Linux rerun](CONTRIBUTING.md#15-minute-linux-endurance-check) on `7fde459` completed 44,236 sandbox runs with no leftover test processes.
+
+### Earlier 30-minute runs
 
 All three native checks passed on their respective validation hosts.
 
@@ -87,7 +91,7 @@ Add `runward` to your `Cargo.toml` (or use `path = "../runward"` for a sibling c
 
 ```toml
 [dependencies]
-runward = "0.1"
+runward = "0.1.1"
 ```
 
 Dispatch the private helper protocol at the very beginning of the trusted

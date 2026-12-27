@@ -1,6 +1,6 @@
 # Security model
 
-Runward is pre-1.0 (`0.1.0` beta). Use a disposable environment for native evaluation.
+Runward is pre-1.0 (`0.1.1` beta). Use a disposable environment for native evaluation.
 The goal is to restrict a process tree that runs untrusted commands inside a
 private copy controlled by a trusted host.
 
