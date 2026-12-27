@@ -245,20 +245,24 @@ fn check(
     #[cfg(target_os = "macos")]
     let lifetime = (hold.unwrap_or_default() + 120).to_string();
     #[cfg(target_os = "macos")]
-    let mut victim = process::Command::new("/bin/sleep")
-        .arg(&lifetime)
-        .spawn()
-        .unwrap();
+    let mut victim = Running(
+        process::Command::new("/bin/sleep")
+            .arg(&lifetime)
+            .spawn()
+            .unwrap(),
+    );
     // A terminal of the same user that the workload tries to read. `script` keeps a
     // pseudo-terminal open, as another Terminal window would.
     #[cfg(target_os = "macos")]
-    let mut terminal = process::Command::new("/usr/bin/script")
-        .args(["-q", "/dev/null", "/bin/sleep", &lifetime])
-        .stdin(process::Stdio::piped())
-        .stdout(process::Stdio::null())
-        .stderr(process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let _terminal = Running(
+        process::Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null", "/bin/sleep", &lifetime])
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     #[cfg(target_os = "macos")]
     std::thread::sleep(std::time::Duration::from_millis(200));
     #[cfg(target_os = "macos")]
@@ -274,7 +278,8 @@ fn check(
             scratch.join("local.sock").display().to_string(),
         ));
         vars.push(("HOLD_SECONDS".into(), hold.unwrap_or_default().to_string()));
-        vars.push(("VICTIM_PID".into(), victim.id().to_string()));
+        vars.push(("VICTIM_PID".into(), victim.0.id().to_string()));
+        vars.extend(tool_cache(&scratch));
         vars.push((
             "ESCAPE_MARKER".into(),
             root.join("escaped").display().to_string(),
@@ -346,10 +351,7 @@ fn check(
         wrapped.command().unwrap().status().unwrap()
     };
     let elapsed = started.elapsed();
-    if !status.success() {
-        eprintln!("Native workload failed: {status}");
-        process::exit(1);
-    }
+    assert!(status.success(), "native workload failed: {status}");
     for name in ["parent", "child"] {
         assert!(work.join(name).is_file());
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -421,13 +423,9 @@ fn check(
             );
         }
         assert!(
-            victim.try_wait().unwrap().is_none(),
+            victim.0.try_wait().unwrap().is_none(),
             "a contained process killed a host process"
         );
-        victim.kill().unwrap();
-        victim.wait().unwrap();
-        terminal.kill().unwrap();
-        terminal.wait().unwrap();
         // A launched app runs asynchronously, so give a successful escape time to show.
         std::thread::sleep(std::time::Duration::from_millis(500));
         for name in ["parent", "child"] {
@@ -458,6 +456,41 @@ fn environment(scratch: &Path) -> Vec<(String, String)> {
         }
     }
     vars
+}
+
+/// A host process that ends with the check, even when the check fails.
+#[cfg(target_os = "macos")]
+struct Running(process::Child);
+
+#[cfg(target_os = "macos")]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Where Apple's command line shims keep their lookup cache, filled by running one here. Entries
+/// depend on `HOME`, so use the workload's.
+#[cfg(target_os = "macos")]
+fn tool_cache(scratch: &Path) -> [(String, String); 2] {
+    let run = |program: &str, argument: &str| {
+        process::Command::new(program)
+            .arg(argument)
+            .env_clear()
+            .envs(environment(scratch))
+            .output()
+            .unwrap()
+    };
+    let filled = run("/usr/bin/git", "--version").status.success();
+    let folder = run("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").stdout;
+    let folder = String::from_utf8(folder).unwrap();
+    let cache = Path::new(folder.trim()).join("xcrun_db");
+    let exists = u8::from(filled && cache.is_file());
+    [
+        ("TOOL_CACHE".into(), cache.display().to_string()),
+        ("TOOL_CACHE_EXISTS".into(), exists.to_string()),
+    ]
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -565,11 +598,33 @@ fn check_links() {
     symlink(disk.join("npmrc"), home.join(".npmrc")).unwrap();
     symlink("/dev/null", home.join(".bash_history")).unwrap();
     // A file where the policy names a folder.
-    fs::write(home.join(".gradle"), b"").unwrap();
+    fs::write(home.join(".m2"), b"").unwrap();
+    // Credentials of tools whose folders are reopened.
+    for name in [
+        ".gradle/develocity/keys.properties",
+        ".nuget/config/corp.config",
+    ] {
+        fs::create_dir_all(home.join(name).parent().unwrap()).unwrap();
+        fs::write(home.join(name), b"secret-token").unwrap();
+    }
+    // Toolchains kept elsewhere in the closed home, one of them beside a linked credential.
+    let shared = home.join("dotfiles/shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("allowed.txt"), b"toolchain-ok").unwrap();
+    fs::write(shared.join("netrc"), b"secret-token").unwrap();
+    fs::write(home.join("dotfiles/private"), b"secret-token").unwrap();
+    symlink(&shared, home.join(".volta")).unwrap();
+    symlink(shared.join("netrc"), home.join(".netrc")).unwrap();
+    // A link to the whole home folder must not reopen it.
+    symlink(&home, home.join(".deno")).unwrap();
+    // A place the host hides itself, named by a link.
+    fs::write(disk.join("host"), b"secret-token").unwrap();
+    symlink(disk.join("host"), root.join("host-link")).unwrap();
     let program = bin.join("tool");
     symlink(helper().unwrap().with_file_name("worker"), &program).unwrap();
     let mode = Containment::Contained;
-    let policy = Policy::for_run(mode, &work, &scratch, &state, Some(&home), vec![]).unwrap();
+    let mut policy = Policy::for_run(mode, &work, &scratch, &state, Some(&home), vec![]).unwrap();
+    policy.hidden.push(root.join("host-link"));
     let launch = Launch {
         program,
         args: vec!["links".into()],

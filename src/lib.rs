@@ -28,7 +28,11 @@ use std::{
     path::{Path, PathBuf},
 };
 /// Resolve executables for a trusted host.
+mod isolated;
 pub mod program;
+mod prove;
+
+pub use prove::prove;
 mod seatbelt;
 pub use seatbelt::profile;
 #[cfg(target_os = "linux")]
@@ -231,8 +235,15 @@ pub struct Policy {
     pub closed: Vec<PathBuf>,
     /// What stays readable inside `closed`: toolchains and package caches. `hidden` still wins
     /// over it, so credentials inside them stay closed.
+    /// On Windows, which refuses every read outside its grants, these are the read-only grants.
     #[serde(default)]
     pub open: Vec<PathBuf>,
+    /// Let an offline run use servers of its own, as tests often do. Linux gives it a private
+    /// network, where it may also use Unix sockets: `closed` and `hidden` must cover every host
+    /// socket. macOS has no private network, so it can also reach servers on this computer.
+    /// Windows refuses it.
+    #[serde(default)]
+    pub local_services: bool,
 }
 
 /// Check prerequisites. On Linux a successful namespace probe is cached.
@@ -299,6 +310,9 @@ pub fn helper_entry() -> Option<i32> {
     if let Some(code) = linux::loopback::dispatch(&mode, &mut arguments) {
         return Some(code);
     }
+    if mode == prove::ARGUMENT {
+        return Some(prove::probe(arguments).map_or(125, |()| 0));
+    }
     if mode != HELPER_ARGUMENT && mode != WRAPPER_ARGUMENT {
         return None;
     }
@@ -360,6 +374,7 @@ const HIDDEN_IN_HOME: &[&str] = &[
     ".dotnet/corefx/cryptography/x509stores",
     ".config/gcloud",
     ".config/gh",
+    ".config/anthropic",
     ".config/github-copilot",
     ".config/goose",
     ".codex",
@@ -368,6 +383,11 @@ const HIDDEN_IN_HOME: &[&str] = &[
     ".claude.json",
     ".zsh_history",
     ".bash_history",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".mysql_history",
+    ".local/share/fish/fish_history",
     "Library/Keychains",
     "Library/Cookies",
     "Library/Mail",
@@ -393,12 +413,35 @@ const HIDDEN_IN_HOME: &[&str] = &[
     ".oci",
     ".ollama",
     ".vault-token",
+    ".password-store",
+    ".fly/config.yml",
+    ".yarnrc.yml",
+    ".bundle/config",
+    ".gem/credentials",
+    ".local/share/gem/credentials",
+    ".composer/auth.json",
+    ".config/composer/auth.json",
+    ".config/containers/auth.json",
+    ".config/git/credentials",
+    ".config/helm/registry",
+    ".config/pip",
+    ".config/rclone",
+    ".config/sops",
+    ".config/stripe",
+    ".microsoft/usersecrets",
     ".pgpass",
     ".my.cnf",
     ".s3cfg",
     ".boto",
     ".m2/settings.xml",
+    ".m2/settings-security.xml",
     ".gradle/gradle.properties",
+    ".gradle/develocity/keys.properties",
+    ".gradle/enterprise/keys.properties",
+    // Init scripts often hold the login for a private repository.
+    ".gradle/init.d",
+    ".gradle/init.gradle",
+    ".gradle/init.gradle.kts",
     ".mozilla",
     ".config/google-chrome",
     ".config/chromium",
@@ -409,6 +452,7 @@ const HIDDEN_IN_HOME: &[&str] = &[
     ".local/share/uv/auth.toml",
     ".nuget/NuGet/NuGet.Config",
     ".nuget/NuGet/NuGet.config",
+    ".nuget/config",
     ".cache/huggingface/token",
     ".cache/huggingface/stored_tokens",
     ".cache/google-chrome",
@@ -423,6 +467,10 @@ const HIDDEN_IN_HOME: &[&str] = &[
     "AppData/Local/Google/Chrome",
     "AppData/Local/Microsoft/Edge",
     "AppData/Roaming/Mozilla",
+    "AppData/Roaming/GitHub CLI",
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/Microsoft/UserSecrets",
+    "AppData/Roaming/NuGet/NuGet.Config",
     "AppData/Roaming/Code",
     "AppData/Roaming/Claude",
 ];
@@ -532,6 +580,31 @@ fn link_targets(hidden: &[PathBuf]) -> Vec<PathBuf> {
         .filter(|path| fs::metadata(path).is_ok_and(|m| !m.file_type().is_char_device()))
         .filter_map(|path| fs::canonicalize(path).ok().filter(|real| real != path))
         .collect()
+}
+
+/// Whether opening `real` would open a closed folder whole, as a toolchain link to the home folder
+/// itself would.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn uncovers_closed(real: &Path, closed: &[PathBuf]) -> bool {
+    closed.iter().any(|root| root.starts_with(real))
+}
+
+/// Seatbelt matches real paths only, so a rule that names a link must name its target too.
+/// Bubblewrap follows links when it mounts.
+#[cfg(target_os = "macos")]
+fn follow_links(policy: &mut Policy) {
+    for list in [&mut policy.closed, &mut policy.hidden] {
+        for real in link_targets(list) {
+            if !list.contains(&real) {
+                list.push(real);
+            }
+        }
+    }
+    for real in link_targets(&policy.open) {
+        if !uncovers_closed(&real, &policy.closed) {
+            policy.open.push(real);
+        }
+    }
 }
 
 /// Canonicalize `path`, or canonicalize its deepest existing ancestor and re-attach
@@ -656,7 +729,21 @@ impl Policy {
         if self.model_hosts.is_some() {
             return Err(Error::Unavailable);
         }
+        if self.local_services && (self.network_open || !self.ports.is_empty()) {
+            return Err(Error::InvalidNetwork);
+        }
         validate_ports(&self.ports, !self.network_open)
+    }
+
+    /// The writable folders, and those between one writable folder and another inside it, outermost
+    /// first. A run must not move or remove them: the next launch would follow a link left in
+    /// their place and make its target writable.
+    fn fixed_folders(&self) -> std::collections::BTreeSet<&Path> {
+        let writable = |folder: &&Path| self.writable.iter().any(|root| folder.starts_with(root));
+        self.writable
+            .iter()
+            .flat_map(|root| root.ancestors().filter(writable))
+            .collect()
     }
 
     fn validate_temporary(&self) -> Result<(), Error> {
@@ -707,6 +794,20 @@ impl Policy {
         home: Option<&Path>,
         ports: Vec<u16>,
     ) -> Result<Self, Error> {
+        let policy = Self::build(containment, copy, scratch, Some(state), home, ports)?;
+        prepare_temporary(&policy.temporary)?;
+        Ok(policy)
+    }
+
+    /// The caller must prepare the temporary folder once it accepts the policy.
+    fn build(
+        containment: Containment,
+        copy: &Path,
+        scratch: &Path,
+        state: Option<&Path>,
+        home: Option<&Path>,
+        ports: Vec<u16>,
+    ) -> Result<Self, Error> {
         if containment == Containment::None {
             return Err(Error::InvalidPath);
         }
@@ -716,16 +817,15 @@ impl Policy {
         validate_ports(&ports, containment == Containment::Contained)?;
         let canonical = |path: &Path| fs::canonicalize(path).map_err(Error::Io);
         let (copy, scratch) = (canonical(copy)?, canonical(scratch)?);
-        let state = canonicalize_best_effort(state);
+        let state = state.map(canonicalize_best_effort);
         let home = home.map(canonicalize_best_effort);
-        for root in [&copy, &scratch, &state].into_iter().chain(home.iter()) {
+        for root in [&copy, &scratch].into_iter().chain(&state).chain(&home) {
             validate_root(root)?;
         }
         let temporary = scratch.join("tmp");
-        prepare_temporary(&temporary)?;
 
         let mut hidden = Vec::with_capacity(1 + home.as_ref().map_or(0, |_| HIDDEN_IN_HOME.len()));
-        hidden.push(state);
+        hidden.extend(state);
         let (closed, open) = match home {
             Some(home) => {
                 #[cfg(windows)]
@@ -740,7 +840,11 @@ impl Policy {
             None => (Vec::new(), Vec::new()),
         };
         Ok(Self {
-            writable: vec![copy, scratch],
+            writable: if copy == scratch {
+                vec![copy]
+            } else {
+                vec![copy, scratch]
+            },
             hidden,
             ports,
             model_hosts: (containment == Containment::ContainedHosts).then(Vec::new),
@@ -748,6 +852,7 @@ impl Policy {
             temporary,
             closed,
             open,
+            local_services: false,
         })
     }
 }
@@ -766,6 +871,10 @@ fn valid_launch_path(path: &Path) -> bool {
 /// On Linux this skips the outer helper startup. Mounts are resolved afresh
 /// on every call. The trusted helper still installs restrictions inside Bubblewrap.
 /// As with `contain`, supervise the child and check its exit and enforcement.
+///
+/// On Linux the run is killed when the thread that started it ends, not only when the process does.
+/// Start it from a thread that outlives it, rather than from a pool that retires idle threads. The
+/// same holds for a command from `contain`.
 pub fn spawn_contained(
     launch: &Launch,
     policy: &Policy,
@@ -814,6 +923,7 @@ pub fn contain(
         // A program installed inside a closed folder must stay executable, so the canonical
         // executable itself is opened without exposing sibling files in its parent directory.
         let mut policy = policy.clone();
+        follow_links(&mut policy);
         if let Ok(program) = fs::canonicalize(&launch.program)
             && policy
                 .closed
@@ -835,7 +945,12 @@ pub fn contain(
         args.push(launch.program.display().to_string());
         args.extend(launch.args.iter().cloned());
         let mut env = launch.env.clone();
-        env.retain(|(name, _)| !matches!(name.as_str(), "TMPDIR" | "CLANG_MODULE_CACHE_PATH"));
+        // `sandbox-exec` runs before the profile applies, so it must not load a workspace library.
+        // System Integrity Protection already drops these variables there when it is on.
+        env.retain(|(name, _)| {
+            !matches!(name.as_str(), "TMPDIR" | "CLANG_MODULE_CACHE_PATH")
+                && !name.starts_with("DYLD_")
+        });
         env.push(("TMPDIR".into(), policy.temporary.display().to_string()));
         env.push((
             "CLANG_MODULE_CACHE_PATH".into(),
@@ -892,6 +1007,7 @@ mod tests {
             env: vec![
                 ("TMPDIR".into(), "/elsewhere".into()),
                 ("HOME".into(), "/h".into()),
+                ("DYLD_INSERT_LIBRARIES".into(), "/work/evil.dylib".into()),
             ],
             cwd: "/private/tmp/run/work".into(),
         };
@@ -913,6 +1029,10 @@ mod tests {
             "/private/tmp/run/scratch/tmp/clang-module-cache"
         );
         assert_eq!(env["HOME"], "/h");
+        assert!(
+            !env.keys().any(|name| name.starts_with("DYLD_")),
+            "sandbox-exec starts outside the sandbox"
+        );
         assert_eq!(wrapped.cwd, launch.cwd);
     }
 
@@ -1055,6 +1175,11 @@ mod tests {
             ".cargo/config.toml",
             ".cache/huggingface/token",
             ".cache/google-chrome",
+            ".gradle/develocity/keys.properties",
+            ".gradle/enterprise/keys.properties",
+            ".gradle/init.d",
+            ".config/containers/auth.json",
+            ".nuget/config",
         ] {
             assert!(policy.hidden.contains(&root.join(entry)), "{entry}");
         }

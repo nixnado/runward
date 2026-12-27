@@ -85,6 +85,7 @@ fn probe(child: bool) {
         );
         // Per-user temp/cache directories under /private/var/folders must not be listable.
         assert!(denied(fs::read_dir("/private/var/folders")));
+        check_tool_lookup();
         check_signals();
         check_app_launch(name);
         check_terminals(name);
@@ -132,6 +133,7 @@ fn probe(child: bool) {
         }
         let error = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        check_socket_pairs();
     }
     #[cfg(windows)]
     {
@@ -248,6 +250,31 @@ fn check_terminals(name: &str) {
         denied(open(std::path::Path::new("/dev/ptmx"))),
         "a pseudo-terminal was allocated"
     );
+}
+
+/// Apple's `git` and `python3` shims read a cache of tool paths beside the user's temporary files.
+/// Without it every call repeats a search that takes seconds. Nothing around it is opened.
+#[cfg(target_os = "macos")]
+fn check_tool_lookup() {
+    let cache = std::path::PathBuf::from(env::var_os("TOOL_CACHE").unwrap());
+    assert!(denied(fs::read_dir(cache.parent().unwrap())));
+    assert!(denied(fs::read(cache.with_file_name("runward-absent"))));
+    assert!(denied(fs::OpenOptions::new().append(true).open(&cache)));
+    if env::var("TOOL_CACHE_EXISTS").as_deref() == Ok("1") {
+        fs::File::open(&cache).expect("the tool lookup cache must stay readable");
+        let git = Command::new("/usr/bin/git")
+            .arg("--version")
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&git.stderr);
+        // Every developer tool on the computer rewrites this cache, so another one may have dropped
+        // the entry made for this run. The search then repeats and cannot save what it finds.
+        let expected = |line: &str| line.contains("couldn't create cache file");
+        assert!(
+            git.status.success() && errors.lines().all(expected),
+            "{errors}"
+        );
+    }
 }
 
 /// A host process outside the sandbox cannot be signalled, while the run's own child can.
@@ -368,13 +395,25 @@ fn probe_links() {
         "../../disk/credentials.toml",
         "../../disk/NuGet.Config",
         "../../disk/npmrc",
+        "../../disk/host",
+        "../../host-link",
+        "../.gradle/develocity/keys.properties",
+        "../.nuget/config/corp.config",
+        "../.netrc",
+        "../.volta/netrc",
+        "../dotfiles/shared/netrc",
+        "../dotfiles/private",
+        "../.deno/dotfile",
+        "../.deno/dotfiles/private",
     ] {
         match fs::read(name) {
             Ok(bytes) => assert!(bytes.is_empty(), "{name} was readable"),
             Err(error) => assert!(denied::<()>(Err(error)), "{name}"),
         }
     }
-    assert_eq!(fs::read("../.cargo/allowed.txt").unwrap(), b"toolchain-ok");
+    for name in ["../.cargo/allowed.txt", "../.volta/allowed.txt"] {
+        assert_eq!(fs::read(name).unwrap(), b"toolchain-ok", "{name}");
+    }
     fs::write("/dev/null", b"discarded").unwrap();
     fs::write("links", b"workspace stays writable").unwrap();
 }
@@ -412,6 +451,7 @@ fn probe_loopback(child: bool) {
     assert_eq!(unix_err.raw_os_error(), Some(libc::EPERM));
     let udp_err = UdpSocket::bind("127.0.0.1:0").unwrap_err();
     assert_eq!(udp_err.raw_os_error(), Some(libc::EPERM));
+    check_socket_pairs();
 
     if !child {
         assert!(
@@ -422,6 +462,15 @@ fn probe_loopback(child: bool) {
                 .success()
         );
     }
+}
+
+/// A datagram pair could be aimed at a host socket. Runtimes need stream pairs for child processes.
+#[cfg(target_os = "linux")]
+fn check_socket_pairs() {
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    let error = UnixDatagram::pair().unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    UnixStream::pair().unwrap();
 }
 
 #[cfg(target_os = "linux")]

@@ -38,7 +38,8 @@ Trusted application
    work, scratch and protected state paths. It passes the user's home to enable
    platform-specific exclusions. `Containment::None` exists for host records.
    Handle any decision to run without isolation entirely in the application.
-2. `Policy::for_run` prepares the temporary directory and exclusions. On Windows
+2. `Policy::for_run`, or `Policy::isolated` for a check that needs only the
+   operating system and named paths, prepares the temporary directory and exclusions. On Windows
    the host adds approved names to `model_hosts`. Never treat a port list as a
    hostname allowlist. Reject incompatible modes.
 3. `contain` returns a new launch. macOS passes a generated profile to Seatbelt.

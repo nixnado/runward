@@ -78,5 +78,13 @@ fn main() {
     sample("seatbelt profile", 1000, || {
         runward::profile(black_box(&policy)).unwrap()
     });
+    // Linux needs a trusted helper, so `linux_launch` measures it end to end.
+    #[cfg(target_os = "macos")]
+    sample("contain", 50, || {
+        runward::contain(black_box(&launch), &policy, || {
+            Err(runward::Error::Unavailable)
+        })
+        .unwrap()
+    });
     sample("command", 5000, || black_box(&launch).command().unwrap());
 }

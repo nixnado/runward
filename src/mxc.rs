@@ -29,10 +29,11 @@ pub(super) fn available() -> bool {
 pub(super) fn validate(policy: &Policy) -> Result<(), Error> {
     policy.validate_temporary()?;
     path(&policy.temporary)?;
-    if !policy.closed.is_empty() || !policy.open.is_empty() {
+    // Every read outside a grant is refused already, so there is nothing to close.
+    if !policy.closed.is_empty() || policy.local_services {
         return Err(Error::Unavailable);
     }
-    for directory in &policy.writable {
+    for directory in policy.writable.iter().chain(&policy.open) {
         path(directory)?;
     }
     for hidden in &policy.hidden {
@@ -184,6 +185,11 @@ fn request(
         }
     }
     fs.readonly_paths.push(path(&exe)?.into());
+    for open in &policy.open {
+        if open.try_exists().map_err(Error::Io)? {
+            fs.readonly_paths.push(path(open)?.into());
+        }
+    }
     let env = std::env::vars_os()
         .map(|(k, v)| {
             Ok((
@@ -290,6 +296,45 @@ mod tests {
         p.network_open = false;
         p.model_hosts = None;
         assert!(matches!(validate(&p), Err(Error::Unavailable)));
+    }
+
+    #[test]
+    fn opened_places_are_read_only_grants_and_nothing_can_be_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("library");
+        std::fs::create_dir(&library).unwrap();
+        let mut policy = Policy::isolated(
+            root.path(),
+            root.path(),
+            None,
+            None,
+            std::slice::from_ref(&library),
+        )
+        .unwrap();
+        policy.open.push(root.path().join("absent"));
+        let program = std::env::current_exe().unwrap();
+        let request = request(&policy, program.as_os_str(), vec![], &program).unwrap();
+        let files = request.filesystem.unwrap();
+        let real = library.canonicalize().unwrap();
+        let named = |list: &[String], path: &Path| {
+            let name = super::path(path).unwrap();
+            list.iter().any(|one| Path::new(one) == Path::new(name))
+        };
+        assert!(named(&files.readonly_paths, &real));
+        assert!(!named(&files.readwrite_paths, &real));
+        assert_eq!(files.readonly_paths.len(), 2, "the program and the library");
+        for unsupported in [
+            Policy {
+                closed: vec![r"C:\Users".into()],
+                ..policy.clone()
+            },
+            Policy {
+                local_services: true,
+                ..policy
+            },
+        ] {
+            assert!(matches!(validate(&unsupported), Err(Error::Unavailable)));
+        }
     }
 
     #[test]

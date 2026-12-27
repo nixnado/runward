@@ -12,10 +12,16 @@ use hyper_util::rt::TokioIo;
 use std::{
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional, join, split},
     net::{TcpListener, TcpStream, lookup_host},
     runtime::{Builder, Runtime},
     sync::Semaphore,
@@ -24,6 +30,7 @@ use tokio::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a tunnel may stay silent in both directions.
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(300);
 const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 
@@ -168,6 +175,53 @@ async fn connect_allowed(host: &str, port: u16) -> Result<TcpStream, StatusCode>
     Err(StatusCode::BAD_GATEWAY)
 }
 
+/// Notes when data arrives, so that a tunnel ends for silence rather than for age.
+struct Watched<'a, R> {
+    reader: R,
+    active: &'a AtomicBool,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.reader).poll_read(context, buffer);
+        if buffer.filled().len() > before {
+            self.active.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+fn watched<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    active: &AtomicBool,
+) -> impl AsyncRead + AsyncWrite + Unpin {
+    let (reader, writer) = split(stream);
+    join(Watched { reader, active }, writer)
+}
+
+/// Carry a tunnel until both sides finish or neither sends anything for `idle`. One quiet side is
+/// normal while the other sends a long upload or response.
+async fn tunnel_streams(
+    client: impl AsyncRead + AsyncWrite,
+    server: impl AsyncRead + AsyncWrite,
+    idle: Duration,
+) {
+    let active = AtomicBool::new(false);
+    let mut client = watched(client, &active);
+    let mut server = watched(server, &active);
+    let mut copy = std::pin::pin!(copy_bidirectional(&mut client, &mut server));
+    while timeout(idle, &mut copy).await.is_err() {
+        if !active.swap(false, Ordering::Relaxed) {
+            break;
+        }
+    }
+}
+
 async fn forward(
     mut request: Request<Incoming>,
     hosts: &[String],
@@ -193,12 +247,7 @@ async fn forward(
         tokio::spawn(async move {
             let _slot = slot;
             if let Ok(Ok(client)) = timeout(CONNECT_TIMEOUT, upgraded).await {
-                let mut stream = stream;
-                let _ = timeout(
-                    TUNNEL_TIMEOUT,
-                    tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut stream),
-                )
-                .await;
+                tunnel_streams(TokioIo::new(client), stream, TUNNEL_TIMEOUT).await;
             }
         });
         return status(StatusCode::OK);
@@ -282,6 +331,8 @@ impl Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     #[test]
     fn matching_is_exact_and_ignores_port() {
         let names = vec!["model.example".into()];
@@ -384,6 +435,59 @@ mod tests {
             Proxy::start(&["model.example:443".into()]),
             Err(Error::InvalidPath)
         ));
+    }
+
+    /// Both outer ends of a tunnel and the task that carries it.
+    fn tunnelled(
+        idle: Duration,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, near) = tokio::io::duplex(64);
+        let (far, server) = tokio::io::duplex(64);
+        let task = tokio::spawn(tunnel_streams(near, far, idle));
+        (client, server, task)
+    }
+
+    fn block_on(test: impl Future<Output = ()>) {
+        let limit = Duration::from_secs(10);
+        let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime
+            .block_on(async { timeout(limit, test).await })
+            .expect("the tunnel test finished in time");
+    }
+
+    #[test]
+    fn a_tunnel_outlives_its_idle_limit_while_one_side_sends() {
+        const IDLE: Duration = Duration::from_millis(200);
+        block_on(async {
+            let (mut client, mut server, task) = tunnelled(IDLE);
+            for _ in 0..12 {
+                server.write_all(b"x").await.unwrap();
+                client.read_exact(&mut [0]).await.unwrap();
+                tokio::time::sleep(IDLE / 4).await;
+            }
+            // The quiet side can still finish its own request and be answered.
+            client.write_all(b"bye").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut end = String::new();
+            server.read_to_string(&mut end).await.unwrap();
+            assert_eq!(end, "bye");
+            drop(server);
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_silent_tunnel_is_closed() {
+        block_on(async {
+            let (mut client, mut server, task) = tunnelled(Duration::from_millis(100));
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            task.await.unwrap();
+        });
     }
 
     #[test]
